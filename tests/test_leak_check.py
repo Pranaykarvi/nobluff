@@ -82,6 +82,7 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             if "crashlog" in BUG: note("signup failed " + json.dumps(d))
             self.out(500, traceback.format_exc() + repr(d) if "page" in BUG else {"error": "sorry"})
+import socket; socket.getfqdn = lambda name="": name  # HTTPServer looks its name up, which can take half a minute on a Mac
 HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
 '''
 
@@ -127,6 +128,7 @@ class H(BaseHTTPRequestHandler):
         if os.path.exists("jammed"): return self.out(503, {})
         open("people.txt", "a").write(body)
         self.out(200, {"session": secrets.token_urlsafe(24), "code": "%06d" % (100000 + secrets.randbelow(899999))})
+import socket; socket.getfqdn = lambda name="": name  # HTTPServer looks its name up, which can take half a minute on a Mac
 HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
 '''
 

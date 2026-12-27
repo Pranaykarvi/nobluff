@@ -24,6 +24,7 @@ import ipaddress
 import json
 import random
 import socket
+import socketserver
 import sqlite3
 import traceback
 import zipfile
@@ -1421,6 +1422,10 @@ class Fake:
 
         class Quiet(ThreadingHTTPServer):
             daemon_threads = True
+
+            def server_bind(self):  # the usual one looks up the machine's name, which can take half a minute on a Mac
+                socketserver.TCPServer.server_bind(self)
+                self.server_name, self.server_port = self.server_address[:2]
 
             def handle_error(self, *a):
                 pass

@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -329,7 +330,8 @@ class CannotCheckTest(Base):
 class OnlineTest(Base):
     @classmethod
     def setUpClass(cls):
-        cls.server = HTTPServer(("127.0.0.1", 0), FakeRegistry)
+        with mock.patch("socket.getfqdn", lambda name="": name):  # can take half a minute on a Mac
+            cls.server = HTTPServer(("127.0.0.1", 0), FakeRegistry)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{cls.server.server_port}"
         cls.at = ["--pypi-url", url, "--npm-url", url]

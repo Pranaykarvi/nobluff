@@ -361,6 +361,25 @@ class Bisect(Base):
         self.assertEqual(refs, self.git("for-each-ref"))
         self.assertFalse((self.dir / ".git/BISECT_LOG").exists())
 
+    def test_git_that_quotes_bad(self):
+        """Newer versions of git say: is the first 'bad' commit."""
+        self.history()
+        self.write({"check.py": self.CHECK})
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d, "git")
+            real = shutil.which("git")
+            fake.write_text(f"""#!/bin/sh
+case "$*" in *bisect*) ;; *) exec '{real}' "$@";; esac
+out=$('{real}' "$@"); code=$?
+echo "$out" | sed "s/is the first bad commit/is the first 'bad' commit/"
+exit $code
+""")
+            fake.chmod(0o755)
+            r = subprocess.run([PY, str(SCRIPT), "bisect", "--good", self.shas[0], "--cmd", f"{PY} check.py", "--also", "check.py"], cwd=self.dir,
+                               env={**os.environ, "PATH": d + os.pathsep + os.environ["PATH"]}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("FIRST BAD COMMIT\n" + self.shas[6], r.stdout)
+
     def test_unrunnable_neighbour_gives_a_range(self):
         self.history(broken=(5, 6))
         self.write({"check.py": self.CHECK})

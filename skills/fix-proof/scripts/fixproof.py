@@ -1665,7 +1665,8 @@ def bisect(a, p):
     git("update-ref", "--no-deref", "HEAD", bad, cwd=repo)
     code, out, err = git("bisect", "start", "--no-checkout", bad, good, cwd=repo)
     seen, state = {bad: "bad", good: "good"}, None
-    while not code and "is the first bad commit" not in out:
+    first = re.compile(r"^([0-9a-f]{40,64}) is the first ['\"]?bad['\"]? commit", re.M)  # newer git puts quotes around bad
+    while not code and not first.search(out):
         sha = git("rev-parse", "--verify", "BISECT_HEAD", cwd=repo)[1].strip()
         if not sha or (sha in seen and seen[sha] == state):
             break
@@ -1673,7 +1674,7 @@ def bisect(a, p):
         seen[sha] = state
         show(sha, state, why)
         code, out, err = git("bisect", state, sha, cwd=repo)
-    m = re.search(r"^([0-9a-f]{40,64}) is the first bad commit", out, re.M)
+    m = first.search(out)
     if not m:
         left = re.findall(r"^[0-9a-f]{40,64}$", out, re.M)
         if left:

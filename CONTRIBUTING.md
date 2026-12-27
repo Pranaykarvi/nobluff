@@ -24,7 +24,7 @@ A skill gets into NoBluff only after it has caught something in a trial.
 ## Running the tests
 
 ```bash
-for t in tests/test_*.py; do python3 "$t"; done
+python3 tools/run_tests.py
 ```
 
 Needs git. Node and pytest are used where present.

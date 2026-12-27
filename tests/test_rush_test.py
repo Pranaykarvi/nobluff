@@ -171,6 +171,7 @@ class H(BaseHTTPRequestHandler):
             self.reply(200 if n else 409, {})
         finally:
             c.close()
+import socket; socket.getfqdn = lambda name="": name  # HTTPServer looks its name up, which can take half a minute on a Mac
 ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 '''
 
@@ -196,6 +197,7 @@ class H(BaseHTTPRequestHandler):
                     else: items[int(i)] -= 1
         b = json.dumps(d).encode()
         self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+import socket; socket.getfqdn = lambda name="": name  # HTTPServer looks its name up, which can take half a minute on a Mac
 ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 '''
 

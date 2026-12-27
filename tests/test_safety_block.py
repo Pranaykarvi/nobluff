@@ -569,6 +569,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
     log_message = lambda *a: None
+import socket; socket.getfqdn = lambda name="": name  # HTTPServer looks its name up, which can take half a minute on a Mac
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 """
 CASES = "import json\nfrom app import add, probe\nprobe()\nfor i in range(60): print(json.dumps({'case': f'add {i}', 'out': add(i, 5)}))\n"

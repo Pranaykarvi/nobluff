@@ -7,10 +7,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-latest]
         python: ["3.9", "3.13"]
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python: "3.8"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -23,9 +23,4 @@ jobs:
         with:
           node-version: 22
       - run: python -m pip install pytest
-      - run: |
-          for t in tests/test_*.py; do
-            echo "== $t"
-            python "$t" || failed=1
-          done
-          exit ${failed:-0}
+      - run: python tools/run_tests.py

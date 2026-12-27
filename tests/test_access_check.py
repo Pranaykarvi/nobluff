@@ -82,6 +82,7 @@ class H(BaseHTTPRequestHandler):
         self.out(405, {})
     do_GET = do_POST = do_PATCH = handle_any
 if __name__ == "__main__":
+    import socket; socket.getfqdn = lambda name="": name  # HTTPServer looks its name up, which can take half a minute on a Mac
     HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 '''
 
@@ -291,6 +292,7 @@ class UsedOnce(Base):
                 self.end_headers()
                 self.wfile.write(body)
             do_GET = do_POST = go
+        import socket; socket.getfqdn = lambda name="": name  # HTTPServer looks its name up, which can take half a minute on a Mac
         HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
         """
 
@@ -461,7 +463,8 @@ class Refusals(Base):
 
             def log_message(self, *a):
                 pass
-        srv = HTTPServer(("127.0.0.1", 0), Other)
+        with mock.patch("socket.getfqdn", lambda name="": name):  # can take half a minute on a Mac
+            srv = HTTPServer(("127.0.0.1", 0), Other)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
