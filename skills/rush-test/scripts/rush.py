@@ -1132,7 +1132,7 @@ def start_app(s, fresh=False):
     log = tempfile.TemporaryFile()
     argv, env = with_settings(s.start)
     try:
-        p = Safety.start(argv, ROOT, env, stdout=log, stderr=log)
+        p = Safety.start(argv, ROOT, {"PYTHONUNBUFFERED": "1", **env}, stdout=log, stderr=log)
     except OSError as e:
         raise Bad(f"can't start the app: {e}")
     p.log = log

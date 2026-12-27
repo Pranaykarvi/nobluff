@@ -40,7 +40,7 @@ class Race(Base):
         self.assertIn("usb", self.listed()); self.assertNotIn("lanes/l1", self.listed()); away.rename(other); subprocess.run(["git", "status"], cwd=other, check=True, capture_output=True)
     def test_failed_start_can_be_cleaned(self):
         self.w(".gitattributes", "app.py filter=broken\n"); self.commit("filter")
-        self.sh("git", "config", "filter.broken.smudge", "false"); self.sh("git", "config", "filter.broken.required", "true")
+        self.sh("git", "config", "filter.broken.clean", "cat"); self.sh("git", "config", "filter.broken.smudge", "false"); self.sh("git", "config", "filter.broken.required", "true")
         self.assertIn("clean g", self.r(RACE, "start", "g", "l1", "l2", code=2)); self.assertIn("lanes/l1", self.listed())
         self.r(RACE, "score", "g", code=2); next(self.home.rglob("race.json")).unlink()
         self.r(RACE, "clean", "g"); self.assertNotIn("lanes/l1", self.listed()); self.assertEqual(list(self.home.rglob("race*/*")), [])

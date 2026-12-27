@@ -1964,7 +1964,7 @@ class App:
             self.files = safe.survey()
             safe.check_size([(self.files, 1)])
         safe.given = {**env, **safe.given}  # set by the spec, so not missing
-        self.env = {**safe.env(self.folder), **env}
+        self.env = {**safe.env(self.folder), "PYTHONUNBUFFERED": "1", **env}  # or a stopped app loses its last messages
 
     def start(self):
         """A restart gets a fresh copy too, so a database file inside the project goes back as well."""
