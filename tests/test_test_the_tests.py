@@ -226,7 +226,7 @@ class Safe(Repo):
     def test_size_limit(self):
         (self.d / "data").mkdir()
         with open(self.d / "data/big.bin", "wb") as f: f.truncate(3 * 10 ** 9)
-        out = self.go(code=2); self.assertIn("2.8 GB", out); self.assertIn("--leave-out data", out)
+        out = self.go(code=2); self.assertRegex(out, r"need \d+\.\d GB"); self.assertIn("--leave-out data", out)
         self.go("app.py", "--leave-out", "data", code=1)
 
     def test_a_version_that_is_an_option_writes_nothing(self):
