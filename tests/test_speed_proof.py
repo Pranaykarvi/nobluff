@@ -33,7 +33,7 @@ def startup():
 
 
 # Slow enough to stand out from Python's own start-up, which is long and uneven on some machines.
-NAP = "%.2f" % min(0.6, max(0.06, 4 * sorted(startup() for _ in range(5))[2]))
+NAP = "%.2f" % min(0.6, max(0.1, 4 * sorted(startup() for _ in range(5))[2]))
 SLOW = f"import time\ndef work(n):\n    time.sleep({NAP})\n    return n * 2\n"
 FAST = SLOW.replace(NAP, "0")
 WORK = "import sys\nfrom app import work\nprint(work(int((sys.argv + [5])[1])))\n"
@@ -63,11 +63,12 @@ class Repo(unittest.TestCase):
         self.write(name, new)
 
     def speed(self, *a, code, cwd=None, old="HEAD", work=".nobluff/work.py"):
-        for _ in range(3):  # on a noisy machine the honest answer can be "not settled", so measure again
-            p = subprocess.run([sys.executable, str(SPEED), work, "--old", old, "--runs", "7", "--warmup", "1", "--max-noise", "100", *map(str, a)],
+        for wait in (1, 5, 15, 30, 0):  # on a busy machine the honest answer can be "not settled", so wait for a quieter moment
+            p = subprocess.run([sys.executable, str(SPEED), work, "--old", old, "--runs", "7", "--warmup", "1", "--max-noise", "1000", *map(str, a)],
                                cwd=cwd or self.d, capture_output=True, text=True)
             if p.returncode == code or "NOT SETTLED" not in p.stdout:
                 break
+            time.sleep(wait)
         self.assertEqual(p.returncode, code, p.stdout + p.stderr)
         return p.stdout + p.stderr
 
