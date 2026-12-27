@@ -22,7 +22,7 @@ We found neither mentioned in the commit titles. (The project is a small one we 
 /plugin install nobluff@nobluff
 ```
 
-Needs git and Python 3.8 or later. Developed on Linux. macOS should work but hasn't been tried yet; on Windows, use WSL. No packages, no API keys. Then ask in plain words:
+Needs git and Python 3.8 or later. The tests run on Linux and macOS. On Windows, try WSL; we haven't. No packages, no API keys. Then ask in plain words:
 
 > can I merge this branch? the request is in ISSUE.md
 
@@ -78,7 +78,7 @@ These are small trials, mostly one per skill, mostly on projects we made ourselv
 
 ## Good to know
 
-- **Checks run your code** with your permissions. Most work on temporary copies, leave out `.env` files, keys and links to outside folders, and drop variables that look like credentials. `done-check` and `prompt-proof` run in the project itself. None of this is a sandbox: your code can still reach the network, local services and any absolute path. Use a container for code you don't trust, and commit your work first.
+- **Checks run your code** with your permissions. Most work on temporary copies, leave out `.env` files, keys and links to outside folders, and drop variables that look like credentials. `done-check` and `prompt-proof` run in the project itself. None of this is a sandbox: your code can still reach the network, local services and any absolute path. If a Makefile or wrapper script starts a Python from outside the project that has your package installed in editable mode, your real folder is used, not the copy. Use a container for code you don't trust, and commit your work first.
 - **A scenario is only as good as what it tries.** In most trials the agent had already spotted the problem by reading; the script supplied proof. A clean result covers what was tried and nothing more.
 - **Python gets the deepest support.** JavaScript and TypeScript work in most skills. Exact step-by-step control in `crash-test`, `rush-test` and `growth-check` is Python only.
 - **It costs tokens.** `ship-check` usually runs 2 to 5 checks, not all of them.

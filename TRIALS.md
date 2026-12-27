@@ -55,11 +55,12 @@ Four rounds in which agents tried to make the scripts do damage. All four succee
 1. Through folder links, `behaviour-diff` **deleted a real folder**, and `test-the-tests` and `done-check` **overwrote real files**. `migration-check` passed live database settings to the migration.
 2. After the first repairs, code still reached real files through environment variables such as `PWD`. A dropped key could also make a check give a false answer.
 3. With one shared safety block in every script, packages installed in editable mode still led to real files, and `race` could unstage work when started from a git hook.
-
 4. Commands that install packages, such as `npm ci`, emptied the real `node_modules`, which the copy shares. `uv run` changed the real virtual environment.
 
 These are fixed, and tests repeat most of the attacks. The fourth round's repairs haven't been attacked by anyone new. One known gap: if a Makefile or wrapper script starts a Python from outside the project that has your package installed in editable mode, that code runs from your real folder.
 
 ## Not tried yet
 
-Codebases well above 12,000 lines. Live trials in Go, Java or Ruby. PostgreSQL in a live trial (the tests use it). Windows. macOS, until the first CI run.
+Codebases well above 12,000 lines. Live trials in Go, Java or Ruby. PostgreSQL in a live trial (the tests use it). Windows.
+
+On macOS the tests pass, but no trial has been done there. The first runs on a Mac found that `rush-test` crashed on every web app, and that `fix-proof` didn't understand newer versions of git. Both are fixed.
