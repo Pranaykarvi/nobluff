@@ -1,0 +1,5 @@
+{
+  "name": "nobluff",
+  "owner": { "name": "Pranay Kumar Karvi" },
+  "plugins": [{ "name": "nobluff", "source": "./", "description": "Skills that make AI-written code prove it works." }]
+}

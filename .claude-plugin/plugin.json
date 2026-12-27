@@ -1,0 +1,17 @@
+{
+  "name": "nobluff",
+  "version": "0.1.0",
+  "description": "Skills that check what AI agents claim by running something: it's done, it's fixed, it's just a refactor, it's faster, it's safe to upgrade, users only see their own data.",
+  "author": {
+    "name": "Pranay Kumar Karvi"
+  },
+  "license": "MIT",
+  "keywords": [
+    "verification",
+    "code-review",
+    "testing",
+    "refactoring",
+    "dependencies",
+    "ai-agents"
+  ]
+}
