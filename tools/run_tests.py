@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-LIMIT = 300  # seconds for one file
+LIMIT = 600  # seconds for one file
 
 
 def run(path):

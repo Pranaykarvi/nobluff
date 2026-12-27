@@ -1068,7 +1068,9 @@ def fire(actions, w, together, hang):
         t0[0] = time.monotonic()
         gate.wait(60)
         t0[0] = time.monotonic()
-    os.write(go_w, b"." * len(procs))
+    if procs:       # on a Mac, even writing nothing to a pipe that nobody reads is an error
+        with contextlib.suppress(BrokenPipeError):      # every command has already ended
+            os.write(go_w, b"." * len(procs))
     os.close(go_w)
     for t in threads:
         t.join()

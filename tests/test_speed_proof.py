@@ -8,6 +8,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,8 +23,18 @@ speed = importlib.util.module_from_spec(spec)
 sys.dont_write_bytecode = True
 spec.loader.exec_module(speed)
 
-SLOW = "import time\ndef work(n):\n    time.sleep(0.06)\n    return n * 2\n"
-FAST = SLOW.replace("0.06", "0")
+
+
+def startup():
+    t = time.monotonic()
+    subprocess.run([sys.executable, "-c", "pass"])
+    return time.monotonic() - t
+
+
+# Slow enough to stand out from Python's own start-up, which is long and uneven on some machines.
+NAP = "%.2f" % min(0.6, max(0.06, 4 * sorted(startup() for _ in range(5))[2]))
+SLOW = f"import time\ndef work(n):\n    time.sleep({NAP})\n    return n * 2\n"
+FAST = SLOW.replace(NAP, "0")
 WORK = "import sys\nfrom app import work\nprint(work(int((sys.argv + [5])[1])))\n"
 
 
@@ -51,8 +62,11 @@ class Repo(unittest.TestCase):
         self.write(name, new)
 
     def speed(self, *a, code, cwd=None, old="HEAD", work=".nobluff/work.py"):
-        p = subprocess.run([sys.executable, str(SPEED), work, "--old", old, "--runs", "7", "--warmup", "1", "--max-noise", "100", *map(str, a)],
-                           cwd=cwd or self.d, capture_output=True, text=True)
+        for _ in range(3):  # on a noisy machine the honest answer can be "not settled", so measure again
+            p = subprocess.run([sys.executable, str(SPEED), work, "--old", old, "--runs", "7", "--warmup", "1", "--max-noise", "100", *map(str, a)],
+                               cwd=cwd or self.d, capture_output=True, text=True)
+            if p.returncode == code or "NOT SETTLED" not in p.stdout:
+                break
         self.assertEqual(p.returncode, code, p.stdout + p.stderr)
         return p.stdout + p.stderr
 
@@ -83,18 +97,18 @@ class Catches(Repo):
     def test_new_version_crashes_or_hangs(self):
         self.versions(FAST, "def work(n):\n    raise KeyError('boom')\n")
         self.assertIn("boom", self.speed(code=1))
-        self.write("app.py", SLOW.replace("0.06", "30"))
+        self.write("app.py", SLOW.replace(NAP, "30"))
         self.assertIn("ran past", self.speed("--timeout", 2, code=1))
 
     def test_files_left_behind_are_flagged(self):
-        cached = "import os, time\ndef work(n):\n    if not os.path.exists('c.txt'):\n        time.sleep(0.06)\n        open('c.txt', 'w').close()\n    return n * 2\n"
+        cached = f"import os, time\ndef work(n):\n    if not os.path.exists('c.txt'):\n        time.sleep({NAP})\n        open('c.txt', 'w').close()\n    return n * 2\n"
         self.versions(SLOW, cached)
         self.assertIn("leaves files behind (c.txt)", self.speed(code=0))
         self.assertFalse((self.d / "c.txt").exists())
 
     def test_memory_growth_is_flagged(self):
         hungry = "import time\ndef work(n):\n    x = b'1' * 40_000_000\n    return n * 2\n"
-        self.versions(SLOW.replace("0.06", "0.12"), hungry)
+        self.versions(SLOW.replace(NAP, str(2 * float(NAP))), hungry)
         self.assertIn("peak memory went up", self.speed(code=0))
 
 
