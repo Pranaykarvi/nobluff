@@ -5,7 +5,7 @@ description: Checks "it will scale" by running one operation on growing data and
 
 # Growth Check
 
-`GROWTH` means `python3 <this skill's folder>/scripts/growth.py`. Run it from the project folder. It works on temporary copies without `.env` files, links that lead outside, or credentials from the environment, and prints what it dropped. Options: `--with-env-file`, `--keep-env NAME`, `--env NAME=VALUE`. The code can still reach the network, services on this machine and absolute paths.
+`GROWTH` means `python3 <this skill's folder>/scripts/growth.py`. Run it from the project folder. It works on temporary copies without `.env` files, links that lead outside, or credentials from the environment, and says so. Options: `--with-env-file`, `--keep-env NAME`, `--env NAME=VALUE`. The code can still reach the network, services on this machine and absolute paths.
 
 1. **Choose the size that will really happen.** Ask, or look at production counts: rows now, growth per month, and the largest single customer, not the average.
 2. **Set limits before running.** For example: one page load may use at most 10 queries at any size.
@@ -25,8 +25,8 @@ description: Checks "it will scale" by running one operation on growing data and
        return orders.list_page(conn, page=1)
    ```
    Several operations can share one setup: `run_list(conn)`, `run_search(conn)`. Call what users call, including the template, where lazy loading hides. Search for a rare term too. For a pure function, Postgres, MySQL, an ORM or another language, read `references/other-setups.md`.
-4. **Run** `GROWTH .nobluff/scale.py --real 200000`. It counts at 50 to 1,350 items, then times larger sizes, up to `--real`. Start above the page size. `--python .venv/bin/python` uses the project's packages.
-5. **Read it.** Costliest at the real size comes first. Exit 0: no bad growth found. Exit 1: a `PROBLEM`. Exit 2: not settled. Look into each `CHECK` too.
+4. **Run** `GROWTH .nobluff/scale.py --real 200000`. It counts at 50 to 1,350 items, then times larger sizes, up to `--real`. Start above the page size. It uses the active virtual environment or `.venv`; else pass `--python PATH`.
+5. **Read it.** Costliest at the real size comes first. Exit 0: no bad growth found. 1: a `PROBLEM`. 2: not settled. Look into each `CHECK` too.
    "Time grows faster than anything counted" means slow work is hidden in one line or a library. Look in the function it names. Never report it as clean.
 
 ## Which growth is fine
@@ -58,4 +58,4 @@ Before suggesting a fix, read `references/fixes.md` and try it in a scratch copy
 
 Plans and full scans are checked for SQLite only. Work inside C libraries, such as pandas, shows only in the timing, which `--counts-only` skips. Locks, network delay and cache size aren't covered.
 
-Offer to keep or delete the scenario afterwards. Don't commit it unasked.
+Offer to delete the scenario afterwards. Don't commit it unasked.

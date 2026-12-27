@@ -207,7 +207,7 @@ class Runs(Base):
         self.assertEqual(code, 2, out)
         self.assertIn("no settings", out)
         self.assertIn(".env", out)
-        self.assertIn("MY_SECRET_THING", out)
+        self.assertIn("that may be logins", out)
         self.assertNotIn("do-not-open-me", out)
         self.assertNotIn("hush-hush", out)
 

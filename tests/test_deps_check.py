@@ -407,6 +407,19 @@ class OnlineTest(Base):
         self.assertNotIn("NOT LOOKED UP", r.stdout)
 
 
+class DevelopmentFolders(Base):
+    def test_build_and_measuring_scripts_are_not_production_code(self):
+        self.write({"package.json": '{"name": "x", "devDependencies": {"esbuild": "1", "rolldown": "1"}}', "src/index.ts": "export const a = 1\n",
+                    "build/types.ts": "import 'rolldown'\n", "perf-measures/size/check.ts": "import 'esbuild'\n",
+                    "runtime-tests/deno-jsx/deno.precompile.json": '{"imports": {"@std/assert": "jsr:@std/assert@^1"}}',
+                    "runtime-tests/deno-jsx/a.test.tsx": "import { assertEquals } from '@std/assert'\n"})
+        out = self.check(code=0)
+        for name in ("esbuild", "rolldown", "@std/assert is imported"):
+            self.assertNotIn("PROBLEM     " + name, out)
+        self.write({"src/index.ts": "import 'esbuild'\n"})
+        self.check(code=1)
+
+
 class PartsTest(unittest.TestCase):
     def test_toml_reader(self):
         text = 'a.b = "x#y" # c\n[p]\nd = [\n "q>=1", # w\n \'z\',\n]\nt = {v = "1", e = ["m"]}\nm = """\nhi\n"""\nn = -3\ny = true\n[[s]]\nu = 1\n[[s]]\n"k.l" = "\\u0041"\n[s.w]\nz=0\n'

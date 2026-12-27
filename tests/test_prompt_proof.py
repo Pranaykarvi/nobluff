@@ -487,7 +487,7 @@ class Safe(Base):
         given = {"AA_MODEL_KEY": "hush-1", "AA_URL": "postgres://u:hush-2@db/x", "AA_PLAIN": "b"}
         cmd = f"{sys.executable} env.py"
         with mock.patch.dict(os.environ, given):
-            out = self.go("run", "cases.jsonl", "--old", cmd, "--new", cmd, "--runs", 1, "--keep-env", "AA_MODEL_KEY", "--env", "AA_SET_KEY=c", code=2)
+            out = self.go("run", "cases.jsonl", "--old", cmd, "--new", cmd, "--runs", 1, "--show-env", "--keep-env", "AA_MODEL_KEY", "--env", "AA_SET_KEY=c", code=2)
         self.assertRegex(out, "Not passed to the code being run: .*AA_URL")
         self.assertNotRegex(out, "hush|AA_MODEL_KEY")
         saved = next((self.d / ".nobluff" / "prompt-proof").glob("*/new.jsonl")).read_text()

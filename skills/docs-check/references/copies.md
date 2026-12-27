@@ -25,3 +25,5 @@ Prefer `--env` with a made-up or test value. Ask the user before `--with-env-fil
 Key files such as `.pem`, `.npmrc` and `credentials*` are left out too, and `--with-env-file` doesn't bring them. `node_modules` is linked.
 
 **Examples that are never run**, only listed: those that install, delete, move, rename or publish something, use sudo or the network, start other programs, or name an absolute or `..` path outside the project. Read them against the code yourself.
+
+`--show-env` lists every variable that was left out. `--keep-file PATH` copies one file that would be left out as a possible secret; check first that it is only test data.

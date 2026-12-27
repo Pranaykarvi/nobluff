@@ -147,6 +147,25 @@ class BaseChoice(Base):
         self.r("guard", "--base", "nope", code=2)
         self.r("guard", "--new", "nope", code=2)
 
+    def test_branch_already_contained_in_the_remote_main(self):
+        old = self.sh("git", "rev-parse", "HEAD").strip()
+        self.sh("git", "checkout", "-qb", "feature")
+        self.w("test_app.py", WEAK)
+        self.commit("weaken")
+        self.sh("git", "update-ref", "refs/remotes/origin/main", "HEAD")
+        out = self.r("guard", code=2)
+        self.assertIn(f"feature is already contained in origin/main, so it adds nothing to it. Your local main ({old[:10]}) is different and older. Try: guard --base main", out)
+        self.r("guard", "--base", "main", code=1)
+        self.assertIn("--base main --new feature", self.r("guard", "--new", "feature", code=2))
+        self.sh("git", "update-ref", "refs/heads/main", "HEAD")
+        out = self.r("guard", code=2)
+        self.assertIn("already contained in", out)
+        self.assertIn("Try: guard --base HEAD~1, or the commit before", out)
+        self.sh("git", "checkout", "-q", "main")
+        self.sh("git", "update-ref", "refs/remotes/origin/main", old)
+        self.assertIn("Try: guard --base origin/main", self.r("guard", code=2))
+        self.assertNotIn("contained", self.r("guard", code=2))
+
     def test_main_moved_on(self):
         self.sh("git", "checkout", "-qb", "work")
         self.w("app.py", "def grade(x):\n    return 'P'\n")

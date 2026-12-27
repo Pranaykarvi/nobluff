@@ -7,9 +7,9 @@ description: Stops an operation at every step it takes (file writes, renames, da
 
 "A retry is safe" is rarely tried. This tries it at each step.
 
-`CRASH` means `python3 <this skill's folder>/scripts/crashtest.py`, run from the project root with the project's own Python. It works in a temporary copy.
+`CRASH` means `python3 <this skill's folder>/scripts/crashtest.py`, run from the project root. It works in a temporary copy, with the active virtual environment or `.venv`; else pass `run --python PATH`.
 
-The copy leaves out `.env` files and links that lead outside the project, and credentials in the environment are not passed on. The script prints what it left out. Options: `--with-env-file`, `--keep-env NAME`, `--env NAME=VALUE`. `run` blocks Python network calls, but subprocesses and `cmd` can still reach the network, services on this machine and absolute paths. `node_modules` and `.venv` are links to the real ones, so never install packages from the copy.
+`.env` files, links that lead outside the project and credentials in the environment are left out, and it says so. Options: `--with-env-file`, `--keep-env NAME`, `--env NAME=VALUE`. `run` blocks Python network calls, but subprocesses and `cmd` can still reach the network, services on this machine and absolute paths. `node_modules` and `.venv` are links to the real ones, so never install packages from the copy.
 
 **Only asked a question?** Copy the project to a temp folder, write the scenario and try fixes there, and leave the user's files alone. If asked to fix, keep the scenario in `.nobluff/`. The script writes nothing there. Tell the user it exists; committing it is their choice.
 

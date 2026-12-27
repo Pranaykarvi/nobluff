@@ -790,7 +790,7 @@ assert not _os.path.exists(".env"), "env file"
 assert sorted(k for k in _os.environ if k.startswith("AA_")) == ["AA_KEEP_TOKEN", "AA_PLAIN", "AA_SET_KEY"], "variables"
 """
     GIVEN = {"AA_API_KEY": "hush-1", "AA_URL": "postgres://u:hush-2@localhost/x", "AA_KEEP_TOKEN": "a", "AA_PLAIN": "b"}
-    OPTIONS = ("run", "--keep-env", "AA_KEEP_TOKEN", "--env", "AA_SET_KEY=c")
+    OPTIONS = ("run", "--show-env", "--keep-env", "AA_KEEP_TOKEN", "--env", "AA_SET_KEY=c")
 
     def held(self, out):
         self.assertEqual((os.listdir(self.far), os.listdir(self.dir / "real")), ([], ["in.txt"]))

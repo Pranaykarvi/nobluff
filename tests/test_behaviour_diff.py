@@ -99,14 +99,14 @@ class Behave(Base):
         self.w(".nobluff/c.py", "import json, os, pathlib\nos.makedirs('data/tests', exist_ok=True)\nfor f in ('data/tests/real.txt', 'inner/v.txt'): pathlib.Path(f).write_text('changed')\n"
                "print(json.dumps({'case': 'near', 'out': pathlib.Path('near').read_text()}))\n")
         for new in ("working", "HEAD"):
-            said = self.go("--new", new); self.assertIn("Left out 1 link that points outside the project: data", said); self.assertEqual(said.count("Left out"), 1)
+            said = self.go("--new", new); self.assertIn("Left out 1 link that points outside the project: data", said); self.assertEqual(said.count("Left out 1 link"), 1)
             self.assertEqual(((out / "tests/real.txt").read_text(), (self.d / "real/v.txt").read_text()), ("mine", "keep"))
     def test_secrets_stay_out(self):
         self.w(".env", "K=1"); self.w(".env.example", "K="); self.commit("env"); os.mkfifo(self.d / "pipe")
         self.w(".nobluff/c.py", "import json, os\nprint(json.dumps({'case': 'seen', 'out': [os.path.exists('.env'), os.path.exists('.env.example'), os.environ.get('GITHUB_PAT'), os.environ.get('SVC')]}))\n")
         os.environ.update(GITHUB_PAT="ghp_zzz", SVC="amqp://u:hunter2@h"); self.addCleanup(lambda: [os.environ.pop(k) for k in ("GITHUB_PAT", "SVC")])
         see = lambda *a: (self.go("--json", ".nobluff/o.json", "--expect", "x", *a), json.loads((self.d / ".nobluff/o.json").read_text()))[0]
-        out = see(); self.assertIn("Left out files that may hold secrets: .env ", out); self.assertIn("GITHUB_PAT", out); self.assertNotIn("hunter2", out)
+        out = see("--show-env"); self.assertIn("Left out files that may hold secrets: .env ", out); self.assertIn("GITHUB_PAT", out); self.assertNotIn("hunter2", out)
         probe = "test ! -e .env && test -e .env.example && test -z \"$GITHUB_PAT$SVC\""
         self.go("--setup", probe); self.go("--setup", probe, code=2, *("--with-env-file",)); self.go("--setup", probe, "--keep-env", "SVC", code=2); self.go("--setup", probe, "--env", "SVC=1", code=2)
     def test_size_and_report_path(self):

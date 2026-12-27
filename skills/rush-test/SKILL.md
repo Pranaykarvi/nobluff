@@ -7,9 +7,9 @@ description: Checks the claim "it's fine when two people do it at once" by forci
 
 Most races are one mistake: check first, write later. Two people both pass the check before either writes.
 
-`RUSH` means `python3 <this skill's folder>/scripts/rush.py`, run from the project root. It works in a temporary copy.
+`RUSH` means `python3 <this skill's folder>/scripts/rush.py`, run from the project root. It works in a temporary copy, with the active virtual environment or `.venv`; else pass `--python PATH`.
 
-The copy leaves out `.env` files and links that lead outside the project, and credentials in the environment are not passed on. The script prints what it left out. Options: `--with-env-file`, `--keep-env NAME`, `--env NAME=VALUE`. The code can still reach databases, the network, services on this machine and absolute paths. Use throwaway ones. `node_modules` and `.venv` are links to the real ones, so never install packages from the copy.
+`.env` files, links that lead outside the project and credentials in the environment are left out, and it says so. Options: `--with-env-file`, `--keep-env NAME`, `--env NAME=VALUE`. The code can still reach databases, the network, services on this machine and absolute paths. Use throwaway ones. `node_modules` and `.venv` are links to the real ones, so never install packages from the copy.
 
 1. **Find the pairs.** Look for a read followed by a write that depends on it: `if not exists: insert`, `balance = balance - x`, `get_or_create`, read file then save, a payment call followed by "mark as paid". Include double clicks, retries and jobs. Then find the **reader**: for every "always equals" rule (total = sum of parts), pair each write with several steps with someone reading halfway through.
 2. **Write what must hold** in the user's words: "one item, one order", "money in equals money out". Not from the code.

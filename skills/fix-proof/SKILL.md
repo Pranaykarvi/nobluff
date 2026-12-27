@@ -27,7 +27,7 @@ It works in temporary copies. `.env` files, links that leave the project and cre
 7. **Prove it:**
    `FIX prove --old HEAD --cmd "python -m pytest" --tests tests/test_refund.py --expect "text from the bug"`
    Use `--old HEAD` for uncommitted work, else the commit before the fix. Without `--tests`, it uses every changed test file.
-   - Exit 0: shown. Exit 1: not shown, or the suite broke. Exit 2: could not check. 2 is never a pass.
+   - Exit 0: shown. Exit 1: not shown, partly fixed, or suite broken. Exit 2: could not check. 2 is never a pass.
    - Read each `old:` line. It should be the reported bug, and a crash the right crash.
 8. **Look for the same mistake elsewhere.** Search for the pattern, not the name. List each place.
 

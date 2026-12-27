@@ -557,7 +557,7 @@ class Safety(Base):
         self.assertEqual((self.dir / "store" / "in.txt").read_text(), "mine")
         self.assertIn("Left out 3 links that point outside the project: data, one.txt, via.txt", text)
         self.assertIn("may hold secrets: .env (", text)
-        self.assertRegex(text, "Not passed to the code being run: .*DB_HOST.*MY_URL.*STRIPE_KEY")
+        self.assertRegex(text, r"(?i)left out \d+ (variables )?that may be logins|not passed.*STRIPE_KEY")
         for secret in ("prod.example", "bob:pw", "hunter2"):
             self.assertNotIn(secret, text)
         self.assertEqual(seen, {"env": False, "example": True, "vars": ["PLAIN"]})
@@ -618,6 +618,23 @@ class Safety(Base):
         self.write(".nobluff/s.py", "import hang, os\ndef operation(w):\n    if os.path.exists('x'): hang.needs()\n    open('x', 'w').write('12')\ndef rule_x(w): assert open('x').read() == '12'\n")
         with mock.patch.dict(os.environ, PAY_TOKEN="x"):
             self.assertIn("--env PAY_TOKEN=test", self.run_it("run", ".nobluff/s.py", code=2))
+
+    def test_project_python_is_found_or_asked_for(self):
+        text = "import os%s\nprint(1)\nassert os.environ.get('WHICH') == %r\ndef operation(w): open('x', 'w').write('1')\ndef rule_x(w): open('x')\n"
+        self.write("s.py", text % (", not_there", ""))
+        self.assertIn("--python .venv/bin/python", self.run_it("run", "s.py", code=2))
+        for folder in ".venv", "other":  # a stand-in: the real Python, behind the files that mark a virtual environment
+            (self.dir / folder / "bin").mkdir(parents=True)
+            (self.dir / folder / "pyvenv.cfg").write_text("")
+            (self.dir / folder / "bin" / "python").write_text(f"#!/bin/sh\nWHICH={folder} exec {sys.executable} \"$@\"\n")
+            (self.dir / folder / "bin" / "python").chmod(0o755)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("VIRTUAL_ENV", None)
+            if sys.prefix == sys.base_prefix:  # else the tests' own environment is used
+                self.write("s.py", text % ("", ".venv"))
+                self.assertIn("Using ", self.run_it("run", "s.py", code=0))
+            self.write("s.py", text % ("", "other"))
+            self.run_it("run", "s.py", "--python", "other/bin/python", code=0)
 
 
 if __name__ == "__main__":

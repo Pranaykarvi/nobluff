@@ -536,7 +536,7 @@ class Safety(Base):
         self.assertEqual((self.d / "store" / "in.txt").read_text(), "mine")
         self.assertIn("Left out 3 links that point outside the project: data, one.txt, via.txt", text)
         self.assertIn("may hold secrets: .env (", text)
-        self.assertRegex(text, "Not passed to the code being run: .*DB_HOST.*MY_URL.*STRIPE_KEY")
+        self.assertRegex(text, r"(?i)left out \d+ (variables )?that may be logins|not passed.*STRIPE_KEY")
         for secret in ("prod.example", "bob:pw", "hunter2"):
             self.assertNotIn(secret, text)
         self.assertEqual(seen, {"env": False, "example": True, "vars": ["PLAIN"]})
@@ -606,6 +606,21 @@ class Safety(Base):
         text = "import os\nfrom lib import part\nassert (os.path.exists('big'), os.path.exists('out/y')) == (%s)\ndef setup(n): return list(range(n))\ndef run(s): return part.many(s)\n"
         self.scenario(text % "False, False", code=0)
         self.scenario(text % "False, True", "--data", "out/", "--sizes", 20, 60, 180, code=0)
+
+    def test_project_python_is_found_or_asked_for(self):
+        (self.d / "app.py").write_text(APP + "def many(xs): return [str(x) for x in xs]\n")
+        text = "import os, app%s\nassert os.environ.get('WHICH') == %r\ndef setup(n): return list(range(n))\ndef run(items): return app.dedupe(items[:9]) + sum(1 for x in app.many(items))\n"
+        self.assertIn("--python .venv/bin/python", self.scenario(text % (", not_there", ""), code=2))
+        for folder in ".venv", "other":  # a stand-in: the real Python, behind the files that mark a virtual environment
+            (self.d / folder / "bin").mkdir(parents=True)
+            (self.d / folder / "pyvenv.cfg").write_text("")
+            (self.d / folder / "bin" / "python").write_text(f"#!/bin/sh\nWHICH={folder} exec {sys.executable} \"$@\"\n")
+            (self.d / folder / "bin" / "python").chmod(0o755)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("VIRTUAL_ENV", None)
+            if sys.prefix == sys.base_prefix:  # else the tests' own environment is used
+                self.assertIn("Using ", self.scenario(text % ("", ".venv"), code=0))
+            self.scenario(text % ("", "other"), "--python", "other/bin/python", "--sizes", 20, 60, 180, code=0)
 
 
 if __name__ == "__main__":

@@ -23,3 +23,5 @@ Prefer `--env` with a made-up or test value. Ask the user before `--with-env-fil
 **Not a sandbox.** Code in the copy can still use the network, services on this machine and files named by full path. Ask before running anything that could change a shared database.
 
 `.git` is left out too. `--link NAME` links one more big folder instead of copying it. Tests that write there change your real files, so use it only for data that is read.
+
+`--show-env` lists every variable that was left out. `--keep-file PATH` copies one file that would be left out as a possible secret; check first that it is only test data.

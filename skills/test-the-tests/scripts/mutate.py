@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue
@@ -30,6 +31,48 @@ KNOWN = JS | TS | C_LIKE | GENERIC | HASH | {".go"}
 def fail(m):
     print(f"error: {m}", file=sys.stderr)
     sys.exit(2)
+
+
+HEAD = re.compile(r"""^\s*(?:(?:export|default|public|private|protected|internal|static|async|final|override|abstract|synchronized|pub(?:\([^)]*\))?|get|set|local|virtual|inline)\s+)*
+    (?:(?:function\s*\*?|def|fn|fun|func(?:\s*\([^)]*\))?)\s+(?P<a>[\w$.]+[?!]?)|(?:const|let|var)\s+(?P<b>[\w$]+)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:function\b|\(|[\w$]+\s*=>|<)
+    |(?:class|struct|impl|interface|module|object)\s+(?P<c>[\w$.:]+)|(?:[\w$<>\[\],.?*&:]+\s+)*[*&]?(?P<d>[#\w$]+)\s*(?:=\s*(?:async\s*)?\(.*=>|\([^;]*$|\(.*\{\s*$|\(.*\{.*\}\s*$))""", re.X)
+NOT_A_NAME = {"if", "for", "while", "switch", "catch", "return", "else", "do", "try", "with", "elif", "match", "await", "throw", "new", "typeof", "super", "constructor("}
+
+
+def python_places(src):
+    """[(first line, last line, name)] of the functions and classes, outer ones first."""
+    out, todo = [], [(ast.parse(src), "")]
+    while todo:
+        node, name = todo.pop()
+        for n in ast.iter_child_nodes(node):
+            inner = name
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                inner = f"{name}.{n.name}".lstrip(".")
+                out.append((min([n.lineno] + [d.lineno for d in n.decorator_list]), n.end_lineno, inner))
+            todo.append((n, inner))
+    return sorted(out, key=lambda x: (x[0], -x[1]))
+
+
+def place_of(lines, at, spans):
+    """The function around a line, or "" at the top level. Outside Python it goes by indentation, so it is a guess."""
+    if spans is not None:
+        return next((n for a, b, n in reversed(spans) if a <= at <= b), "")
+    names, depth = [], None
+    for text in reversed(lines[:at]):
+        indent = len(text) - len(text.lstrip())
+        if not text.strip() or depth is not None and indent >= depth:
+            continue
+        m = HEAD.match(text) if len(text) < 300 else None
+        name = m and next((g for g in m.groups() if g), None)
+        if name and m["d"] and text[m.end("d"):].lstrip().startswith("(") and re.search(r"=>|\bfunction\b", text):
+            name = None  # a call that takes a callback
+        if name and name not in NOT_A_NAME and not (depth is None and m["d"] and not text.rstrip().endswith("{")):
+            names.insert(0, name)
+        joined = text.lstrip()[0] in ")}"  # the header it belongs to starts further up, at the same depth
+        depth = indent + joined
+        if not indent and not joined:
+            break
+    return ".".join(names)
 
 
 def python_edits(src):
@@ -817,6 +860,8 @@ def build(files, since):
             edits = list(dict.fromkeys(python_edits(src) if p.suffix == ".py" else other_edits(src, p.suffix.lower())))
         except (SyntaxError, ValueError) as e:
             fail(f"can't read {f}: {e}")
+        texts = src.decode("utf-8", "replace").split("\n")
+        spans = python_places(src) if p.suffix == ".py" else None
         lines, sha = src.split(b"\n"), hashlib.sha1(src).hexdigest()
         show = lambda b: b.decode("utf-8", "replace").strip()
         for s, e, new in edits:
@@ -830,9 +875,61 @@ def build(files, since):
                 except (SyntaxError, ValueError):
                     continue
             key = f"{f}|{s}|{e}|{new}|{sha}"
-            out.append({"id": hashlib.sha1(key.encode()).hexdigest()[:7], "file": f, "line": line, "start": s, "end": e, "new": new, "sha": sha,
+            out.append({"id": hashlib.sha1(key.encode()).hexdigest()[:7], "file": f, "line": line, "in": place_of(texts, line, spans), "start": s, "end": e, "new": new, "sha": sha,
                         "before": show(lines[line - 1]), "after": show(made.split(b"\n")[line - 1]) or "(removed)"})
     return out
+
+
+TICK = 30  # seconds between progress lines
+
+
+def span(seconds):
+    seconds = max(1, round(seconds))
+    return f"{seconds} s" if seconds < 90 else f"{seconds / 60:.0f} min"
+
+
+class Progress:
+    """Says how long the run will take, then how far it is."""
+
+    def __init__(self, count, copies, first, a):
+        self.count, self.copies, self.done, self.survived, self.begin, self.over = count, copies, 0, 0, time.monotonic(), threading.Event()
+        total = first * -(-count // copies)
+        self.say(f"the tests pass in {first:.1f} s; {count} breaks, {copies} at a time: about {span(total)}")
+        if total > 300:
+            tips = ["name only the test files for this code in --test", "make the tests stop at the first failure (pytest -x, --bail)"]
+            tips += [] if a.since or a.survivors else ["--since main for changed lines only"]
+            tips += [f"--max {max(10, int(count * 240 / total))} for a sample of about 4 min"] if int(count * 240 / total) >= 10 else []
+            tips += [f"--jobs {os.cpu_count()}"] if copies < min(count, (os.cpu_count() or 1) - 1) else []
+            self.say("to make it shorter: " + "; ".join(tips))
+        threading.Thread(target=self.tick, daemon=True).start()
+
+    @staticmethod
+    def say(text):
+        print(text, file=sys.stderr, flush=True)
+
+    def add(self, survived):
+        with Safety.lock:
+            self.done += 1
+            self.survived += survived
+
+    def tick(self):
+        while not self.over.wait(TICK):
+            used = time.monotonic() - self.begin
+            left = f", about {span(used / self.done * (self.count - self.done))} left" if self.done else ""
+            self.say(f"{self.done} of {self.count} done, {self.survived} survived{left}")
+
+
+def show(left):
+    """Survivors in the order of the code, under the function they are in."""
+    head = line = None
+    for m in sorted(left, key=lambda m: (m["file"], m["line"], m.get("start", 0))):
+        if head != (m["file"], m.get("in", "")):
+            head, line = (m["file"], m.get("in", "")), None
+            print(f"\n{m['file']}" + (f"  in {head[1]}" if head[1] else ""))
+        if line != m["line"]:
+            line = m["line"]
+            print(f"  line {line}: {m['before']}")
+        print(f"    {m['id']}  {m['after']}")
 
 
 def some(names):
@@ -865,6 +962,9 @@ class Safety:
     ENV_FILE = re.compile(r"(?!.*[.-](?:example|sample|template)$|(?:example|sample|template)\.env$)(?:\.env(?:rc)?(?:[.-].+)?|service[-_]?accounts?\b.*\.json|.+\.env|\.dev\.vars(?:\..+)?"
                           r"|[._]netrc|\.pypirc|\.pgpass|\.git-credentials|id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?)$", re.I)
     CI = re.compile(r"\.(?:md|rst|txt|lock)$|(?:^|[.-])(?:lock|ci|travis|pipelines?|shrinkwrap)\.(?:json|ya?ml)$|^(?:go\.sum|Jenkinsfile|docs?|\.github|\.gitlab|\.circleci|\.buildkite)$", re.I)
+    TESTS = re.compile(r"_*(tests?|testing|test[-_]?data|specs?|fixtures?)_*$", re.I)
+    TEST_FILE = re.compile(r"^(test_.*|conftest)\.py$|[._-](test|spec)s?\.\w+$", re.I)
+    ASIDE = {"script", "scripts", "ci", "example", "examples", "benchmark", "benchmarks"}
     WORDS = set("KEY KEYS APIKEY TOKEN SECRET SECRETS PASSWORD PASSWORDS PASSWD PASS PWD PASSPHRASE PAT CRED CREDS CREDENTIAL CREDENTIALS "
                 "DSN AUTH ASKPASS PRIVATE SALT JWT BEARER SK WEBHOOK KUBECONFIG TOKENS PASSCODE".split())
     GLUED = re.compile(r"(?<!COM)(?<!BY)(?<!TRES)PASS$|CONN(ECTION)?_?STR(ING)?$|SECRETKEYBASE$|(PASSCODE|PASSWORD|PASSWD|PWD|SECRET|TOKEN)$|(API|SECRET|SSH|ACCESS|PRIVATE|SIGNING|ENCRYPTION|CRYPT|AUTH|MASTER|SERVICE|HOST|GPG|DEPLOY|LICENSE|CLIENT|APP)KEY$")
@@ -896,8 +996,10 @@ class Safety:
                 self.fail(f"--env needs NAME=VALUE: {x}")
             self.given.update([x.split("=", 1)])
         self.with_env, self.big, self.said = opt("with_env_file", False), opt("big", False), set()
+        self.show_env, self.tracked = opt("show_env", False), None
+        self.keep_files = [self.inside(x, "--keep-file", link_ok=True) for x in opt("keep_file", [])]
         self.keep_home, self.git_user, self.deps, self.sites = opt("keep_home", False), None, None, {}
-        self.dropped = {}  # name: "login" or "file"
+        self.kept, self.dropped = set(), {}  # name: "login" or "file"
         self.names = {self.root, os.path.abspath(root)}  # every way the project's path is written
         typed = os.environ.get("PWD", "")
         if os.path.isabs(typed) and self.under(os.path.realpath(typed), self.root):
@@ -932,7 +1034,9 @@ class Safety:
                 parser.add_argument(*a, **k)
         add("--env", action="append", default=[], metavar="NAME=VALUE", help="set a variable for the code being run")
         add("--keep-env", action="append", default=[], metavar="NAME", help="pass on a variable that looks like a login or a live service")
+        add("--show-env", action="store_true", help="list every variable that is not passed on")
         if copies:
+            add("--keep-file", action="append", default=[], metavar="PATH", help="copy this file even though it may hold a secret")
             add("--with-env-file", action="store_true", help="also copy .env files, .netrc and other files with logins")
             add("--leave-out", action="append", default=[], metavar="PATH", help="a file or folder to leave out of the copies")
             add("--keep-home", action="store_true", help="let the code use your real home folder instead of an empty temporary one")
@@ -945,7 +1049,7 @@ class Safety:
         if fresh:
             shown = [x.encode("utf-8", "backslashreplace").decode().replace("\n", "\\n") for x in fresh[:20]]
             if len(fresh) == 1:
-                start = start.replace("links that point", "link that points").replace("submodules that are", "submodule that is")
+                start = start.replace("links that point", "link that points").replace("submodules that are", "submodule that is").replace("test keys that git tracks", "test key that git tracks")
             print(start.replace("#", str(len(fresh))) + ", ".join(shown)
                   + (f" and {len(fresh) - 20} more" if len(fresh) > 20 else "") + end, file=sys.stderr, flush=True)
 
@@ -1019,19 +1123,35 @@ class Safety:
         """Installed packages, which are linked and not copied."""
         return os.path.basename(path) == "node_modules" and os.path.isdir(path) or os.path.isfile(os.path.join(path, "pyvenv.cfg"))
 
-    def left_out(self, rel, secret, read=None):
-        """read returns the text of the file, for the few that hold a login only sometimes."""
+    def left_out(self, rel, secret, read=None, tracked=False):
+        """read returns the text of the file, for the few that hold a login only sometimes. tracked: known to be in git."""
         parts, low = rel.split(os.sep), rel.lower()
-        text = read() if read and not self.with_env and re.search(r"(^|/)\.(npmrc|yarnrc(\.yml)?)$|\.(key|pem)$", low) else ""
-        if not self.with_env and (re.search(r"(^|/)\.(aws/credentials|kube/config|docker/config\.json)$", low)
-                                  or re.search(r"(?i)_auth|authtoken|_password" if low.endswith(("rc", ".yml")) else r"-----BEGIN [A-Z ]*PRIVATE KEY", text)):
-            secret.add(rel)
+        if self.SKIP & set(parts) or any(self.under(rel, x) for x in self.leave):
             return True
-        for i, n in enumerate(parts):
-            if self.ENV_FILE.match(n) and not self.with_env:
-                secret.add(os.sep.join(parts[:i + 1]))
-                return True
-        return bool(self.SKIP & set(parts)) or any(self.under(rel, x) for x in self.leave)
+        if self.with_env or any(self.under(rel, x) or self.under(x, rel) for x in self.keep_files):
+            return False
+        text = read() if read and re.search(r"(^|/)\.(npmrc|yarnrc(\.yml)?)$|\.(key|pem)$", low) else ""
+        found = next((os.sep.join(parts[:i + 1]) for i, n in enumerate(parts) if self.ENV_FILE.match(n)), None)
+        if re.search(r"(^|/)\.(aws/credentials|kube/config|docker/config\.json)$", low) or re.search(
+                r"(?i)_auth|authtoken|_password" if low.endswith(("rc", ".yml")) else r"-----BEGIN [A-Z ]*PRIVATE KEY", text):
+            found = rel
+        if found == rel and re.search(r"\.(key|pem)$|(^|/)id_\w+$", low) and any(self.TESTS.match(n) for n in parts[:-1]) and (tracked or self._is_tracked(rel)):
+            self.kept.add(rel)
+            return False
+        if found:
+            secret.add(found)
+        return bool(found)
+
+    def _is_tracked(self, rel):
+        if self.tracked is None:
+            with contextlib.suppress(OSError):
+                r = subprocess.run(["git", "ls-files", "-z"], cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self.tracked = set(os.fsdecode(r.stdout).split("\0"))
+        return rel in (self.tracked or ())
+
+    def _say_secrets(self, secret):
+        self.say("Left out files that may hold secrets: ", secret, " (--with-env-file copies them, --keep-file PATH copies one)")
+        self.say("Copied # test keys that git tracks: ", self.kept)
 
     @staticmethod
     def _start_of(path):
@@ -1065,7 +1185,7 @@ class Safety:
                     dirs.remove(n)
                 if kind:
                     out.append((kind, rel, size))
-        self.say("Left out files that may hold secrets: ", secret, " (--with-env-file copies them)")
+        self._say_secrets(secret)
         self.deps = [x for x in out if x[0] == "deps"]
         return out
 
@@ -1085,7 +1205,7 @@ class Safety:
             info, name = line.split("\t", 1)
             _, kind, sha, size = info.split()
             rel = os.path.join(base, name)
-            if self.left_out(rel, found, lambda: self._git("cat-file", "blob", sha, cwd=home)):
+            if self.left_out(rel, found, lambda: self._git("cat-file", "blob", sha, cwd=home), tracked=True):
                 continue
             if kind != "commit":
                 out.append(("file", rel, int(size) if size.isdigit() else 0))
@@ -1096,7 +1216,7 @@ class Safety:
             else:
                 out += [("module " + sha, rel, 0), *self.git_files(sha, rel, found)]
         if secret is None:
-            self.say("Left out files that may hold secrets: ", found, " (--with-env-file copies them)")
+            self._say_secrets(found)
         return out
 
     def check_size(self, plans):
@@ -1378,12 +1498,7 @@ class Safety:
         fresh = {k: v for k, v in fresh.items() if k not in self.dropped}
         self.dropped.update(fresh)
         if fresh:
-            used = self._used(fresh)
-            for n in sorted(used)[:5]:
-                self.say("", [n], " is used by this project and was left out. " + self.hint.replace("{name}", n))
-            rest = {k for k in fresh if k not in sorted(used)[:5]}
-            self.say("Not passed to the code being run: ", [k for k in rest if fresh[k] == "login"], " (--keep-env NAME passes one on)")
-            self.say("Not passed on, because they name real files outside the project: ", [k for k in rest if fresh[k] == "file"], " (--env NAME=VALUE sets a test file)")
+            self._say_dropped(fresh)
         inside = os.path.realpath(copy) != self.root
         path = [*(self._imports(copy) if inside else []), cwd, os.path.join(cwd, "src")]
         env.update(self._home(os.path.realpath(copy), env) if inside else {})
@@ -1393,12 +1508,27 @@ class Safety:
         env.update((k, self.rewrite(v, copy)) for k, v in self.given.items())
         return {**env, "PYTHONPATH": os.pathsep.join(path), "PYTHONDONTWRITEBYTECODE": "1", "PWD": cwd, **({"NOBLUFF_COPY": os.path.realpath(copy)} if inside else {}), **more}
 
+    def _say_dropped(self, fresh):
+        """One line, naming only what the project's own code reads. missing() finds the ones that matter to a failure."""
+        used, count = sorted(self._used(fresh)), f"{len(fresh)} variable{'s' * (len(fresh) > 1)}"
+        if self.show_env:
+            self.say("Not passed to the code being run: ", [k for k in fresh if fresh[k] == "login"], " (--keep-env NAME passes one on)")
+            self.say("Not passed on, because they name real files outside the project: ", [k for k in fresh if fresh[k] == "file"], " (--env NAME=VALUE sets a test file)")
+        more = "" if self.show_env else f" ({count} left out in all; --show-env lists them)"
+        if used:
+            names = ", ".join(used[:5]) + (f" and {len(used) - 5} more" if len(used) > 5 else "")
+            self.say("", [names], (" is used by this project and was left out. " if len(used) == 1 else " are used by this project and were left out. ") + self.hint.replace("{name}", used[0]) + more)
+        elif not self.show_env:
+            print(f"Left out {count} that may be logins or name real data (--show-env lists them)", file=sys.stderr, flush=True)
+
     def _used(self, names):
-        """The names that appear in the project's own files. A quick text search that gives up after two seconds."""
+        """The names that the project's own code mentions; in tests, only where they are read. A quick text search that gives up after two seconds."""
         found, end = set(), time.monotonic() + 2
+        read = re.compile(rb"(?:environ\w*|getenv|process\.env|\bENV|LookupEnv)[^\w\n]{0,4}(?:get|fetch|pop)?[^\w\n]{0,4}(\w+)")
         search = re.compile(rb"(?<![A-Za-z0-9_])(?:" + b"|".join(re.escape(os.fsencode(n)) for n in names) + rb")(?![A-Za-z0-9_])")
         for folder, dirs, files in os.walk(self.root):
-            dirs[:] = [d for d in dirs if d not in self.SKIP and not self.CI.search(d) and not self.is_deps(os.path.join(folder, d))]
+            tests = any(self.TESTS.match(x) for x in os.path.relpath(folder, self.root).split(os.sep))
+            dirs[:] = [d for d in dirs if d not in self.SKIP and d.lower() not in self.ASIDE and not self.CI.search(d) and not self.is_deps(os.path.join(folder, d))]
             for n in files:
                 p = os.path.join(folder, n)
                 if self.CI.search(n):
@@ -1408,7 +1538,11 @@ class Safety:
                 with contextlib.suppress(OSError):
                     if os.path.isfile(p) and os.path.getsize(p) < 10 ** 6 and not self.ENV_FILE.match(n):
                         with open(p, "rb") as f:
-                            found.update(os.fsdecode(m) for m in search.findall(f.read()))
+                            text = f.read()
+                            seen = {os.fsdecode(m) for m in search.findall(text)}
+                            if seen and (tests or self.TEST_FILE.search(n)):
+                                seen &= {os.fsdecode(m) for m in read.findall(text)}
+                            found |= seen
         return found
 
     def missing(self, *texts):
@@ -1726,7 +1860,9 @@ def main():
             safe.copy(tmp / str(k), files)
             pool.put(tmp / str(k))
         first = pool.get()
+        begin = time.monotonic()
         code, base = test(first)
+        took = time.monotonic() - begin
         pool.put(first)
         if code != 0:
             names = safe.missing(base)
@@ -1735,6 +1871,11 @@ def main():
         check = {f: checker(f, (ROOT / f).read_bytes(), first, safe.env(first)) for f in {m["file"] for m in live}}
 
         def trial(m):
+            m = check_one(m)
+            progress.add(m.get("status") == "survived")
+            return m
+
+        def check_one(m):
             if STOP.is_set():
                 return m
             d = pool.get()
@@ -1756,6 +1897,7 @@ def main():
                 return {**m, "status": "invalid"}
             return {**m, "status": "survived" if code == 0 else "timeout" if code is None else "caught"}
 
+        progress = Progress(len(live), copies, took, a)
         with ThreadPoolExecutor(pool.qsize()) as ex:
             try:
                 res = list(ex.map(trial, live))
@@ -1764,6 +1906,8 @@ def main():
                 for p in list(safe.running):
                     safe.stop(p)
                 raise
+            finally:
+                progress.over.set()
 
     with safe.locked(STATE):
         now = load()
@@ -1779,8 +1923,7 @@ def main():
     left = [m for m in merged if m["status"] == "survived" and m["id"] not in old["ignored"]]
     counted = [m for m in merged if m["id"] not in old["ignored"] and m["status"] != "invalid"]
     invalid = sum(m["status"] == "invalid" for m in merged)
-    for m in left:
-        print(f"{m['id']} {m['file']}:{m['line']}\n   - {m['before']}\n   + {m['after']}")
+    show(left)
     if not counted:
         fail(f"none of the {invalid} mutants compiled, so nothing was checked")
     note = f" (sampled from {total})" if total > len(live) else ""

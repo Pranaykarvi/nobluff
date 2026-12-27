@@ -1,3 +1,6 @@
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import re
@@ -16,6 +19,10 @@ PACK = HERE.parent / "skills" / "break-it"
 SKILL = PACK if (PACK / "scripts").exists() else HERE.parent
 SCRIPT = SKILL / "scripts" / "breakit.py"
 PY = sys.executable
+sys.dont_write_bytecode = True
+loader = importlib.util.spec_from_file_location("breakit_controller", SCRIPT)
+breakit = importlib.util.module_from_spec(loader)
+loader.loader.exec_module(breakit)
 
 CODE = '''
 import os, time
@@ -79,11 +86,20 @@ class Base(unittest.TestCase):
     def go(self, spec, *args, code=None, head="import breakit as b\nfrom code_ import *\n"):
         (self.dir / ".nobluff" / "spec.py").write_text(head + textwrap.dedent(spec))
         extra = [] if "--seed" in args or "--replay" in args else ["--seed", "7"]
-        r = subprocess.run([PY, str(SCRIPT), ".nobluff/spec.py", "--cases", "300", *extra, *args], cwd=str(self.dir),
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        # In this process: starting Python for the controller each time would double the time of these tests.
+        out, here = io.StringIO(), os.getcwd()
+        os.chdir(str(self.dir))
+        try:
+            with mock.patch.object(sys, "argv", ["breakit.py", ".nobluff/spec.py", "--cases", "300", *extra, *args]), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                try:
+                    got = breakit.cli()
+                except SystemExit as e:
+                    got = e.code
+        finally:
+            os.chdir(here)
         if code is not None:
-            self.assertEqual(r.returncode, code, r.stdout)
-        return r.stdout
+            self.assertEqual(got, code, out.getvalue())
+        return out.getvalue()
 
 
 class Finds(Base):
@@ -126,6 +142,52 @@ class Finds(Base):
         self.assertIn("WRONG ANSWER: above the limit", out)
         self.assertIn("smallest input found: 61\n", out)
         self.assertEqual(out.count("def test_"), 3, out)
+
+    def test_functions_from_a_loop_get_a_test(self):
+        out = self.go('''
+            from code_ import first as other
+            def own(s): return first(s)
+            for f in (first, own):
+                b.never_crashes("loop " + f.__name__, b.just(None), f)
+            def state(rule):
+                b.never_crashes("in a function", b.just(None), rule, allow=[ValueError])
+            state(dec if False else other)
+            for g in (first,):
+                b.never_crashes("in a lambda", b.just(""), lambda s: g(s))
+            @b.prop(b.just(None))
+            def out_is_text(s):
+                f = first(s)
+                assert f
+            ''', code=1, head="import breakit as b\nfrom code_ import first\n")
+        self.assertIn("from code_ import first\n", out)
+        self.assertIn("first(value)", out)
+        self.assertIn("the rule uses g, a loop variable", out)
+        self.assertEqual(out.count("no test could be written"), 1, out)
+
+    def test_numbers_in_text_shrink_to_the_fewest_digits(self):
+        (self.dir / "code_.py").write_text("import re\ndef days(s):\n    m = re.fullmatch(r'(-?)(\\d+) s', s)\n    if m and int(m.group(2)) >= 86400 * 10 ** 4: raise OverflowError('too many')\n")
+        out = self.go('b.never_crashes("big", b.near(["10000000000000 s", "\uff11234567890123 s"]), days)', code=1)
+        self.assertIn("smallest input found: '900000000 s'\n", out)
+
+    def test_project_python_is_found_or_asked_for(self):
+        out = self.go("import not_there", code=2)
+        self.assertIn("--python .venv/bin/python", out)
+        self.assertIn(f"'not_there' can't be imported by {PY}", out)
+        for folder in ".venv", "other":  # a stand-in: the real Python, behind the files that mark a virtual environment
+            (self.dir / folder / "bin").mkdir(parents=True)
+            (self.dir / folder / "pyvenv.cfg").write_text("")
+            (self.dir / folder / "bin" / "python").write_text(f"#!/bin/sh\nWHICH={folder} exec {PY} \"$@\"\n")
+            (self.dir / folder / "bin" / "python").chmod(0o755)
+        spec = "import os\nassert os.environ.get('WHICH') == %r\nb.never_crashes('x', b.ints(0, 9), age)"
+        with mock.patch.dict(os.environ):
+            os.environ.pop("VIRTUAL_ENV", None)
+            if sys.prefix == sys.base_prefix:  # else the tests' own environment is used
+                self.assertIn("Using ", self.go(spec % ".venv", code=0))
+            self.go(spec % "other", "--python", "other/bin/python", code=0)
+            os.environ["VIRTUAL_ENV"] = str(self.dir / "other")
+            if sys.prefix == sys.base_prefix:
+                self.go(spec % "other", code=0)
+        self.go(spec % "x", "--python", "no/such", code=2)
 
     def test_shrinking_keeps_the_same_failure(self):
         (self.dir / "code_.py").write_text("def f(n):\n    if n > 500: raise KeyError(n)\n    if n > 20: raise IndexError(n)\n    return n\n")
@@ -433,7 +495,7 @@ class Safety(Base):
         self.assertEqual((self.dir / "store" / "in.txt").read_text(), "mine")
         self.assertIn("Left out 3 links that point outside the project: data, one.txt, via.txt", text)
         self.assertIn("may hold secrets: .env (", text)
-        self.assertRegex(text, "Not passed to the code being run: .*DB_HOST.*MY_URL.*STRIPE_KEY")
+        self.assertRegex(text, r"(?i)left out \d+ (variables )?that may be logins|not passed.*STRIPE_KEY")
         for secret in ("prod.example", "bob:pw", "hunter2"):
             self.assertNotIn(secret, text)
         self.assertEqual(seen, {"env": False, "example": True, "vars": ["PLAIN"]})

@@ -357,7 +357,7 @@ class Safe(DocsCheck):
         self.write(".env", "X=1")
         code = "import os\nfrom pathlib import Path\ntry: Path('data', 'hit').write_text('x')\nexcept OSError: pass\nPath('near', 'made').write_text('x')\n" \
                "assert not os.path.exists('.env')\nassert 'AA_URL' not in os.environ and os.environ['AA_SET_KEY'] == 'c'"
-        d = self.check("[g](docs/guide.md)\n" + block("python", code), "--run", "--env", "AA_SET_KEY=c", code=0, env={"AA_URL": "postgres://u:hush@db/x"})
+        d = self.check("[g](docs/guide.md)\n" + block("python", code), "--run", "--show-env", "--env", "AA_SET_KEY=c", code=0, env={"AA_URL": "postgres://u:hush@db/x"})
         self.assertEqual((d["blocks_run"], d["check"]), (1, []))
         self.assertEqual((list(far.iterdir()), [p.name for p in (self.root / "docs").iterdir()]), ([], ["guide.md"]))
         notes = self.said

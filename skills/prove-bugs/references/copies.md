@@ -23,3 +23,5 @@ On macOS, a process that detaches itself completely can outlive the run.
 `node_modules` and virtual environments (any folder with a `pyvenv.cfg`) are links to the user's real folders. Workspace packages inside `node_modules` point into the copy. Never install, build or edit inside these folders.
 
 **Size.** The script stops with exit 2 before copying more than 2 GB in total, or more than half the free disk. It names the biggest folder. Use `--leave-out FOLDER` if the code doesn't need it, or `--big` to go ahead.
+
+`--show-env` lists every variable that was left out. `--keep-file PATH` copies one file that would be left out as a possible secret; check first that it is only test data.

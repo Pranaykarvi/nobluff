@@ -23,3 +23,5 @@ Prefer `--env` with a made-up or test value. Ask the user before `--with-env-fil
 **Not a sandbox.** Code in the copy can still use the network, services on this machine and files named by full path. Ask before running anything that could change a shared database.
 
 Two copies of the project are made, one for each version. The generated cases never get credentials, even with `--keep-env`; the `--test` command does.
+
+`--show-env` lists every variable that was left out. `--keep-file PATH` copies one file that would be left out as a possible secret; check first that it is only test data.

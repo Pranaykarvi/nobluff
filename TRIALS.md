@@ -48,6 +48,25 @@ A small Express and TypeScript app written in the ordinary way, and five npm pac
 
 pallets/click, about 12,000 lines and 2,699 tests. `fix-proof` confirmed that a real fix did what its tests claim. `flaky-hunt` found no flaky test, and at first didn't mention 31,000 stress cases that the project leaves out by default. It does now.
 
+## Ordinary questions about real projects
+
+Fresh agents got the skill names and descriptions, a public project and a plain question. Nobody told them which skill to use or what to find.
+
+| Project | Question | What came out |
+|---|---|---|
+| hono, 98,000 lines | "can i ship this?" about a merged redirect fix | The fix works, but `/about/me//` used to reach a route ending in `/` and is now a 404. NEEDS A PERSON |
+| Django, 560,000 lines | "are the tests any good" for `text.py` | 84% of breaks caught. One survivor led to a real bug: shortening `AT&T` as HTML returns nothing |
+| Django | "what if someone passes garbage" to `dateparse.py` | A duration of 1000000000 days makes model validation crash instead of giving an error |
+| requests, 12,000 lines | "is it really fixed?" | Yes. File names in bytes that aren't UTF-8 still crash, before and after |
+| sqlfluff, 236,000 lines | "did anything change, is it faster?" 4.6.0 to 4.6.1 | 612 cases compared, 78 differ, mostly improvements. Speed not settled: the machine was too noisy |
+| httpx, 18,000 lines | documentation check | An example calls `httpx.get(extensions=...)`, which raises a TypeError |
+
+The agent, not the script, spotted the `AT&T` bug's cause, the leftover requests crash and a security fix in sqlfluff. We checked the hono, Django and httpx results again without NoBluff. We haven't looked for existing reports or told the projects.
+
+Choosing a skill: for 30 everyday messages one agent chose sensibly each time, including no skill for ordinary coding. That is one run, outside Claude Code.
+
+What went wrong: `fix-proof` didn't recognise a test runner and wrongly said the tests don't run, and called a partly fixed bug "not fixed". `api-diff` advised a major version because a developer script had changed. `deps-check` called build scripts production code. Several scripts said too much and gave no sign of progress. All fixed since.
+
 ## Attacks on the pack itself
 
 Four rounds in which agents tried to make the scripts do damage. All four succeeded, each in more unusual ways.
@@ -61,6 +80,6 @@ These are fixed, and tests repeat most of the attacks. The fourth round's repair
 
 ## Not tried yet
 
-Codebases well above 12,000 lines. Live trials in Go, Java or Ruby. PostgreSQL in a live trial (the tests use it). Windows.
+Live trials in Go, Java or Ruby. PostgreSQL in a live trial (the tests use it). Windows.
 
 On macOS the tests pass, but no trial has been done there. The first runs on a Mac found that `rush-test` crashed on every web app, and that `fix-proof` didn't understand newer versions of git. Both are fixed.

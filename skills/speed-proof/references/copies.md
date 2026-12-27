@@ -23,3 +23,5 @@ Prefer `--env` with a made-up or test value. Ask the user before `--with-env-fil
 **Not a sandbox.** Code in the copy can still use the network, services on this machine and files named by full path. Ask before running anything that could change a shared database.
 
 Ignored files are not copied either. Name them with `--data PATH`, which must lie inside the project. With `--setup`, `node_modules` is copied for real, so a build may write there.
+
+`--show-env` lists every variable that was left out. `--keep-file PATH` copies one file that would be left out as a possible secret; check first that it is only test data.

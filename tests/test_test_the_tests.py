@@ -152,6 +152,31 @@ class Run(Repo):
         self.assertIn("100%", self.go("a.ts", test=cmd))
 
 
+class Output(Repo):
+    def test_place_of_a_break(self):
+        at = lambda src, n, spans=None: mutate.place_of(src.split("\n"), n, spans)
+        ts = "class A {\n  run(\n    a: number,\n  ): number {\n    if (a) {\n      return 1\n    } else {\n      return 2\n    }\n  }\n}\nexport const f = async (a, b) => {\n  go(a)\n}\nconst top = 1 + 2\nit('x', () => {\n  go(1)\n})\n"
+        self.assertEqual([at(ts, n) for n in (6, 8, 13, 15, 17)], ["A.run", "A.run", "f", "", ""])
+        self.assertEqual(at("func (s *T) Add(a, b int) int {\n\tfor a > b {\n\t\ta--\n\t}\n\treturn a\n}", 3), "Add")
+        self.assertEqual(at("class A {\n  public static int add(int a) {\n    return a + 1;\n  }\n}", 3), "A.add")
+        py = "class A:\n    @x\n    def f(self):\n        def g():\n            return 1\n        return 2\nz = 1\n"
+        self.assertEqual([at(py, n, mutate.python_places(py)) for n in (5, 6, 7)], ["A.f.g", "A.f", ""])
+
+    def test_survivors_are_grouped_in_the_order_of_the_code(self):
+        self.w("app.py", "def low(x):\n    return x + 1\n\ndef grade(x):\n    return 'P' if x >= 50 else 'F'\n")
+        out = self.go("app.py", "--jobs", "2", code=1)
+        self.assertRegex(out, r"app\.py  in low\n  line 2: return x \+ 1\n    \w{7}  .*\n    \w{7}  .*\n(    .*\n)*\napp\.py  in grade\n  line 5: ")
+        self.assertEqual(out.count("line 5:"), 1)
+
+    def test_estimate_and_progress(self):
+        out = self.go("app.py", test="sleep 0.2", code=1); self.assertRegex(out, r"the tests pass in 0\.\d s; 3 breaks, \d at a time: about 1 s"); self.assertNotIn("shorter", out)
+        code = f"import importlib.util, sys; s = importlib.util.spec_from_file_location('m', {str(SCRIPT)!r}); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); m.TICK = 0.3; sys.argv = ['m', 'run', 'app.py', '--jobs', '1', '--test', 'sleep 0.5']; m.main()"
+        p = subprocess.run([sys.executable, "-B", "-c", code], cwd=self.d, capture_output=True, text=True); self.assertRegex(p.stderr, r"\d of 3 done, \d survived, about \d s left")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err): p = mutate.Progress(152, 1, 3.4, unittest.mock.Mock(since=None, survivors=False)); p.over.set()
+        self.assertIn("152 breaks, 1 at a time: about 9 min", err.getvalue()); self.assertIn("--since main", err.getvalue()); self.assertRegex(err.getvalue(), r"--max 7\d ")
+
+
 class Safe(Repo):
     """Attacks: nothing outside the temporary copy may change, and secrets stay out of it."""
     SPY = "import unittest, os, json, stat\nfrom pathlib import Path\nfrom app import grade\nclass T(unittest.TestCase):\n    def test_x(self):\n        grade(1)\n        Path(os.environ['SPY']).write_text(json.dumps({'env': dict(os.environ), 'cwd': os.getcwd(), 'files': {p: os.path.realpath(p) for p in os.listdir('.')}}))\n"
@@ -214,7 +239,7 @@ class Safe(Repo):
 
     def test_credentials_in_the_environment(self):
         env = {"MY_API_KEY": "hunter2", "DB_HOST": "prod", "AWS_PROFILE": "x", "QUEUE": "amqp://u:hunter2@h", "PLAIN": "ok", "GH_TOKEN": "keepme"}
-        out, seen = self.look("--keep-env", "GH_TOKEN", "--env", "DB_HOST=test", env=env)
+        out, seen = self.look("--show-env", "--keep-env", "GH_TOKEN", "--env", "DB_HOST=test", env=env)
         for k in ("MY_API_KEY", "AWS_PROFILE", "QUEUE"):
             self.assertNotIn(k, seen["env"]); self.assertIn(k, out)
         self.assertNotIn("hunter2", out)

@@ -35,6 +35,9 @@ class Safety:
     ENV_FILE = re.compile(r"(?!.*[.-](?:example|sample|template)$|(?:example|sample|template)\.env$)(?:\.env(?:rc)?(?:[.-].+)?|service[-_]?accounts?\b.*\.json|.+\.env|\.dev\.vars(?:\..+)?"
                           r"|[._]netrc|\.pypirc|\.pgpass|\.git-credentials|id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?)$", re.I)
     CI = re.compile(r"\.(?:md|rst|txt|lock)$|(?:^|[.-])(?:lock|ci|travis|pipelines?|shrinkwrap)\.(?:json|ya?ml)$|^(?:go\.sum|Jenkinsfile|docs?|\.github|\.gitlab|\.circleci|\.buildkite)$", re.I)
+    TESTS = re.compile(r"_*(tests?|testing|test[-_]?data|specs?|fixtures?)_*$", re.I)
+    TEST_FILE = re.compile(r"^(test_.*|conftest)\.py$|[._-](test|spec)s?\.\w+$", re.I)
+    ASIDE = {"script", "scripts", "ci", "example", "examples", "benchmark", "benchmarks"}
     WORDS = set("KEY KEYS APIKEY TOKEN SECRET SECRETS PASSWORD PASSWORDS PASSWD PASS PWD PASSPHRASE PAT CRED CREDS CREDENTIAL CREDENTIALS "
                 "DSN AUTH ASKPASS PRIVATE SALT JWT BEARER SK WEBHOOK KUBECONFIG TOKENS PASSCODE".split())
     GLUED = re.compile(r"(?<!COM)(?<!BY)(?<!TRES)PASS$|CONN(ECTION)?_?STR(ING)?$|SECRETKEYBASE$|(PASSCODE|PASSWORD|PASSWD|PWD|SECRET|TOKEN)$|(API|SECRET|SSH|ACCESS|PRIVATE|SIGNING|ENCRYPTION|CRYPT|AUTH|MASTER|SERVICE|HOST|GPG|DEPLOY|LICENSE|CLIENT|APP)KEY$")
@@ -66,8 +69,10 @@ class Safety:
                 self.fail(f"--env needs NAME=VALUE: {x}")
             self.given.update([x.split("=", 1)])
         self.with_env, self.big, self.said = opt("with_env_file", False), opt("big", False), set()
+        self.show_env, self.tracked = opt("show_env", False), None
+        self.keep_files = [self.inside(x, "--keep-file", link_ok=True) for x in opt("keep_file", [])]
         self.keep_home, self.git_user, self.deps, self.sites = opt("keep_home", False), None, None, {}
-        self.dropped = {}  # name: "login" or "file"
+        self.kept, self.dropped = set(), {}  # name: "login" or "file"
         self.names = {self.root, os.path.abspath(root)}  # every way the project's path is written
         typed = os.environ.get("PWD", "")
         if os.path.isabs(typed) and self.under(os.path.realpath(typed), self.root):
@@ -102,7 +107,9 @@ class Safety:
                 parser.add_argument(*a, **k)
         add("--env", action="append", default=[], metavar="NAME=VALUE", help="set a variable for the code being run")
         add("--keep-env", action="append", default=[], metavar="NAME", help="pass on a variable that looks like a login or a live service")
+        add("--show-env", action="store_true", help="list every variable that is not passed on")
         if copies:
+            add("--keep-file", action="append", default=[], metavar="PATH", help="copy this file even though it may hold a secret")
             add("--with-env-file", action="store_true", help="also copy .env files, .netrc and other files with logins")
             add("--leave-out", action="append", default=[], metavar="PATH", help="a file or folder to leave out of the copies")
             add("--keep-home", action="store_true", help="let the code use your real home folder instead of an empty temporary one")
@@ -115,7 +122,7 @@ class Safety:
         if fresh:
             shown = [x.encode("utf-8", "backslashreplace").decode().replace("\n", "\\n") for x in fresh[:20]]
             if len(fresh) == 1:
-                start = start.replace("links that point", "link that points").replace("submodules that are", "submodule that is")
+                start = start.replace("links that point", "link that points").replace("submodules that are", "submodule that is").replace("test keys that git tracks", "test key that git tracks")
             print(start.replace("#", str(len(fresh))) + ", ".join(shown)
                   + (f" and {len(fresh) - 20} more" if len(fresh) > 20 else "") + end, file=sys.stderr, flush=True)
 
@@ -189,19 +196,35 @@ class Safety:
         """Installed packages, which are linked and not copied."""
         return os.path.basename(path) == "node_modules" and os.path.isdir(path) or os.path.isfile(os.path.join(path, "pyvenv.cfg"))
 
-    def left_out(self, rel, secret, read=None):
-        """read returns the text of the file, for the few that hold a login only sometimes."""
+    def left_out(self, rel, secret, read=None, tracked=False):
+        """read returns the text of the file, for the few that hold a login only sometimes. tracked: known to be in git."""
         parts, low = rel.split(os.sep), rel.lower()
-        text = read() if read and not self.with_env and re.search(r"(^|/)\.(npmrc|yarnrc(\.yml)?)$|\.(key|pem)$", low) else ""
-        if not self.with_env and (re.search(r"(^|/)\.(aws/credentials|kube/config|docker/config\.json)$", low)
-                                  or re.search(r"(?i)_auth|authtoken|_password" if low.endswith(("rc", ".yml")) else r"-----BEGIN [A-Z ]*PRIVATE KEY", text)):
-            secret.add(rel)
+        if self.SKIP & set(parts) or any(self.under(rel, x) for x in self.leave):
             return True
-        for i, n in enumerate(parts):
-            if self.ENV_FILE.match(n) and not self.with_env:
-                secret.add(os.sep.join(parts[:i + 1]))
-                return True
-        return bool(self.SKIP & set(parts)) or any(self.under(rel, x) for x in self.leave)
+        if self.with_env or any(self.under(rel, x) or self.under(x, rel) for x in self.keep_files):
+            return False
+        text = read() if read and re.search(r"(^|/)\.(npmrc|yarnrc(\.yml)?)$|\.(key|pem)$", low) else ""
+        found = next((os.sep.join(parts[:i + 1]) for i, n in enumerate(parts) if self.ENV_FILE.match(n)), None)
+        if re.search(r"(^|/)\.(aws/credentials|kube/config|docker/config\.json)$", low) or re.search(
+                r"(?i)_auth|authtoken|_password" if low.endswith(("rc", ".yml")) else r"-----BEGIN [A-Z ]*PRIVATE KEY", text):
+            found = rel
+        if found == rel and re.search(r"\.(key|pem)$|(^|/)id_\w+$", low) and any(self.TESTS.match(n) for n in parts[:-1]) and (tracked or self._is_tracked(rel)):
+            self.kept.add(rel)
+            return False
+        if found:
+            secret.add(found)
+        return bool(found)
+
+    def _is_tracked(self, rel):
+        if self.tracked is None:
+            with contextlib.suppress(OSError):
+                r = subprocess.run(["git", "ls-files", "-z"], cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self.tracked = set(os.fsdecode(r.stdout).split("\0"))
+        return rel in (self.tracked or ())
+
+    def _say_secrets(self, secret):
+        self.say("Left out files that may hold secrets: ", secret, " (--with-env-file copies them, --keep-file PATH copies one)")
+        self.say("Copied # test keys that git tracks: ", self.kept)
 
     @staticmethod
     def _start_of(path):
@@ -235,7 +258,7 @@ class Safety:
                     dirs.remove(n)
                 if kind:
                     out.append((kind, rel, size))
-        self.say("Left out files that may hold secrets: ", secret, " (--with-env-file copies them)")
+        self._say_secrets(secret)
         self.deps = [x for x in out if x[0] == "deps"]
         return out
 
@@ -255,7 +278,7 @@ class Safety:
             info, name = line.split("\t", 1)
             _, kind, sha, size = info.split()
             rel = os.path.join(base, name)
-            if self.left_out(rel, found, lambda: self._git("cat-file", "blob", sha, cwd=home)):
+            if self.left_out(rel, found, lambda: self._git("cat-file", "blob", sha, cwd=home), tracked=True):
                 continue
             if kind != "commit":
                 out.append(("file", rel, int(size) if size.isdigit() else 0))
@@ -266,7 +289,7 @@ class Safety:
             else:
                 out += [("module " + sha, rel, 0), *self.git_files(sha, rel, found)]
         if secret is None:
-            self.say("Left out files that may hold secrets: ", found, " (--with-env-file copies them)")
+            self._say_secrets(found)
         return out
 
     def check_size(self, plans):
@@ -548,12 +571,7 @@ class Safety:
         fresh = {k: v for k, v in fresh.items() if k not in self.dropped}
         self.dropped.update(fresh)
         if fresh:
-            used = self._used(fresh)
-            for n in sorted(used)[:5]:
-                self.say("", [n], " is used by this project and was left out. " + self.hint.replace("{name}", n))
-            rest = {k for k in fresh if k not in sorted(used)[:5]}
-            self.say("Not passed to the code being run: ", [k for k in rest if fresh[k] == "login"], " (--keep-env NAME passes one on)")
-            self.say("Not passed on, because they name real files outside the project: ", [k for k in rest if fresh[k] == "file"], " (--env NAME=VALUE sets a test file)")
+            self._say_dropped(fresh)
         inside = os.path.realpath(copy) != self.root
         path = [*(self._imports(copy) if inside else []), cwd, os.path.join(cwd, "src")]
         env.update(self._home(os.path.realpath(copy), env) if inside else {})
@@ -563,12 +581,27 @@ class Safety:
         env.update((k, self.rewrite(v, copy)) for k, v in self.given.items())
         return {**env, "PYTHONPATH": os.pathsep.join(path), "PYTHONDONTWRITEBYTECODE": "1", "PWD": cwd, **({"NOBLUFF_COPY": os.path.realpath(copy)} if inside else {}), **more}
 
+    def _say_dropped(self, fresh):
+        """One line, naming only what the project's own code reads. missing() finds the ones that matter to a failure."""
+        used, count = sorted(self._used(fresh)), f"{len(fresh)} variable{'s' * (len(fresh) > 1)}"
+        if self.show_env:
+            self.say("Not passed to the code being run: ", [k for k in fresh if fresh[k] == "login"], " (--keep-env NAME passes one on)")
+            self.say("Not passed on, because they name real files outside the project: ", [k for k in fresh if fresh[k] == "file"], " (--env NAME=VALUE sets a test file)")
+        more = "" if self.show_env else f" ({count} left out in all; --show-env lists them)"
+        if used:
+            names = ", ".join(used[:5]) + (f" and {len(used) - 5} more" if len(used) > 5 else "")
+            self.say("", [names], (" is used by this project and was left out. " if len(used) == 1 else " are used by this project and were left out. ") + self.hint.replace("{name}", used[0]) + more)
+        elif not self.show_env:
+            print(f"Left out {count} that may be logins or name real data (--show-env lists them)", file=sys.stderr, flush=True)
+
     def _used(self, names):
-        """The names that appear in the project's own files. A quick text search that gives up after two seconds."""
+        """The names that the project's own code mentions; in tests, only where they are read. A quick text search that gives up after two seconds."""
         found, end = set(), time.monotonic() + 2
+        read = re.compile(rb"(?:environ\w*|getenv|process\.env|\bENV|LookupEnv)[^\w\n]{0,4}(?:get|fetch|pop)?[^\w\n]{0,4}(\w+)")
         search = re.compile(rb"(?<![A-Za-z0-9_])(?:" + b"|".join(re.escape(os.fsencode(n)) for n in names) + rb")(?![A-Za-z0-9_])")
         for folder, dirs, files in os.walk(self.root):
-            dirs[:] = [d for d in dirs if d not in self.SKIP and not self.CI.search(d) and not self.is_deps(os.path.join(folder, d))]
+            tests = any(self.TESTS.match(x) for x in os.path.relpath(folder, self.root).split(os.sep))
+            dirs[:] = [d for d in dirs if d not in self.SKIP and d.lower() not in self.ASIDE and not self.CI.search(d) and not self.is_deps(os.path.join(folder, d))]
             for n in files:
                 p = os.path.join(folder, n)
                 if self.CI.search(n):
@@ -578,7 +611,11 @@ class Safety:
                 with contextlib.suppress(OSError):
                     if os.path.isfile(p) and os.path.getsize(p) < 10 ** 6 and not self.ENV_FILE.match(n):
                         with open(p, "rb") as f:
-                            found.update(os.fsdecode(m) for m in search.findall(f.read()))
+                            text = f.read()
+                            seen = {os.fsdecode(m) for m in search.findall(text)}
+                            if seen and (tests or self.TEST_FILE.search(n)):
+                                seen &= {os.fsdecode(m) for m in read.findall(text)}
+                            found |= seen
         return found
 
     def missing(self, *texts):
@@ -784,6 +821,7 @@ JUNK = {".git", "__pycache__", ".nobluff"}
 RESAMPLES = 4000
 ENOUGH = 0.2  # seconds of work in the old version, beyond start-up
 SETUP_LIMIT = 900
+EARLY = 5  # pairs of runs before the first look at the noise
 
 
 class Stop(Exception):
@@ -871,12 +909,14 @@ class WrongOutput(Exception):
 
 
 class Version:
-    def __init__(self, label, root, sub, tmp, safe):
+    def __init__(self, label, root, sub, tmp, safe, ref, longest):
         self.label, self.root, self.cwd, self.safe = label, root, root / sub, safe
         env = safe.env(root, self.cwd)
         paths = dict.fromkeys([str(p) for p in (self.cwd, self.cwd / "src", root, root / "src")] + env["PYTHONPATH"].split(os.pathsep))
         self.env = {**env, "PYTHONPATH": os.pathsep.join(paths), "PYTHONHASHSEED": "0",
-                    "PYTHONPYCACHEPREFIX": str(tmp / f"pyc_{root.name}")}
+                    "PYTHONPYCACHEPREFIX": str(tmp / f"pyc_{root.name}"),
+                    "NOBLUFF_REPO": str(safe.root), "NOBLUFF_REF": ref,
+                    "NOBLUFF_PAD": "." * (longest - len(os.fsencode(ref)))}  # the size of the environment alone can shift timings
         self.log = tmp / f"log_{root.name}"
         self.started_with = set()
 
@@ -1017,14 +1057,44 @@ def first_difference(a, b):
     return out
 
 
-def measure(bench, old, dup, new, size, a):
-    """Time one size. "wrong" holds the first difference in output, if any."""
-    at = "" if size is None else f" at size {size}"
-    truth, first = bench.run(old, size, True)
-    if not truth.strip():
-        raise Stop(f"the workload printed nothing{at}, so a wrong answer would go unseen; print the result")
-    wrong = []
+def span(t):
+    t = max(1, round(t))
+    return f"{t}s" if t < 90 else f"{t // 60}m {t % 60:02d}s" if t < 5400 else f"{t / 3600:.1f}h"
 
+
+class Plan:
+    """How long the whole run takes, from the first run of each version at each size."""
+    def __init__(self, a, begun):
+        self.a, self.begun, self.cost, self.left = a, begun, {}, {}
+
+    def saw(self, size, who, seconds):
+        self.cost.setdefault(size, {}).setdefault(who, []).append(seconds)
+
+    def round(self, size):
+        """One set of the four timed runs: old, old again, and old against new."""
+        c = self.cost[size]
+        return 3 * median(c["old"]) + median(c["new"])
+
+    def expect(self, size, sets=None):
+        c = self.cost[size]
+        warm = (self.a.warmup - 1) * (2 * median(c["old"]) + median(c["new"])) if sets is None else 0
+        self.left[size] = warm + self.round(size) * (self.a.runs if sets is None else sets)
+
+    def total(self):
+        return time.monotonic() - self.begun + sum(self.left.values())
+
+    def say(self, text):
+        print(text, file=sys.stderr, flush=True)
+
+
+def timed(bench, plan, v, size, warm=False):
+    t = time.monotonic()
+    text, m = bench.run(v, size, warm)
+    plan.saw(size, v.label, max(time.monotonic() - t, m["wall"]))  # with the time to start and clean up
+    return text, m
+
+
+def checker(old, new, truth, at, a, wrong):
     def check(v, text):
         if text == truth:
             return
@@ -1035,34 +1105,118 @@ def measure(bench, old, dup, new, size, a):
             wrong.append(first_difference(truth, text))
         if not a.keep_timing:
             raise WrongOutput
+    return check
 
-    def turns(x, y):
+
+def first_runs(bench, plan, old, dup, new, size, a):
+    """The first warm-up of each version. It checks the output and shows how long a run takes."""
+    at = "" if size is None else f" at size {size}"
+    truth, _ = timed(bench, plan, old, size, True)
+    if not truth.strip():
+        raise Stop(f"the workload printed nothing{at}, so a wrong answer would go unseen; print the result")
+    wrong = []
+    check = checker(old, new, truth, at, a, wrong)
+    try:
+        for v in (dup, new):
+            check(v, timed(bench, plan, v, size, True)[0])
+    except WrongOutput:
+        pass
+    else:
+        plan.expect(size)
+    return truth, wrong
+
+
+def noise_of(x, y, metric, alpha):
+    lo, _, hi = interval(*([max(m[metric], 1e-6) for m in g] for g in (x, y)), alpha)
+    return max(hi, 1 / lo) - 1
+
+
+def too_noisy(x, y, a, factor=1.0):
+    """Will the old version against itself stay past the noise limit after all runs? Noise shrinks with the
+    square root of their number. Returns {metric: noise after all runs}, or None when a verdict is still possible."""
+    scale = math.sqrt(len(x) / a.runs)
+    seen = {k: noise_of(x, y, k, a.alpha) * scale for k in ("wall", "cpu")}
+    limit = factor * a.max_noise / 100
+    if seen[a.metric] <= limit:
+        return None
+    busy = median(m["cpu"] for m in x + y) >= 0.4 * median(m["wall"] for m in x + y)
+    return None if a.metric == "wall" and busy and seen["cpu"] <= limit else {**seen, "busy": busy}
+
+
+def advice(plan, size, noise, seconds, a):
+    """What helps against noise, with what it costs."""
+    at = "" if size is None else f" at size {size}"
+    runs = max(a.runs + 5, math.ceil(a.runs * (noise / (a.max_noise / 100)) ** 2 * 1.2))
+    more = plan.round(size) * runs
+    out = [f"more work per run: one run of the old version took {ms(seconds)}{at}. " + (
+        f"Aim for {ms(max(2.0, 4 * seconds))}, with a larger size or by repeating the call inside the workload" if seconds < 5 else "That is already long, so try the other two first")]
+    with contextlib.suppress(OSError, AttributeError):
+        load, cores = os.getloadavg()[0], os.cpu_count() or 1
+        out.append(f"fewer other programs: the load is {load:.1f} on {cores} core{'s' * (cores > 1)}" + (", so other work is competing. Wait for it or stop it" if load > max(1.5, 0.75 * cores) else ""))
+    out.append(f"more runs: --runs {runs} should bring {noise:.0%} noise under the {a.max_noise:g}% limit, in about {span(more)}{at}" + (", which is a lot; try the others first" if more > 1200 else ""))
+    return out
+
+
+def measure(bench, plan, old, dup, new, size, a, truth, wrong):
+    """Time one size. "wrong" holds the first difference in output, if any."""
+    at = "" if size is None else f" at size {size}"
+    check = checker(old, new, truth, at, a, wrong)
+
+    def turns(x, y, look=None):
         got = {"x": [], "y": []}
         for i in range(a.runs):
             for k, v in (("x", x), ("y", y)) if i % 2 == 0 else (("y", y), ("x", x)):
-                text, m = bench.run(v, size)
+                text, m = timed(bench, plan, v, size)
                 check(v, text)
                 got[k].append(m)
+            if look and look(got["x"], got["y"]):
+                break
         return got["x"], got["y"]
 
+    hopeless = []
+
+    def look(x, y):
+        """Stop early when no verdict can come of this. Halfway, when all these runs are done, that is certain."""
+        n = len(x)
+        if n not in (EARLY, a.runs):
+            return False
+        was = plan.total()
+        plan.expect(size, a.runs - n + a.runs)
+        if n == EARLY and plan.total() > 1.25 * was:
+            plan.say(f"runs take longer than the first ones did: now roughly {span(plan.total())} in all")
+        bad = too_noisy(x, y, a, 1.0 if n == a.runs else 1.5)
+        if bad:
+            hopeless.append(bad)
+        elif n < a.runs and too_noisy(x, y, a):
+            seen = too_noisy(x, y, a)[a.metric]
+            plan.say(f"noisy so far{at}: heading for {seen:.0%}, limit {a.max_noise:g}%. It may not settle. What helps:")
+            for line in advice(plan, size, seen, median(m["wall"] for m in x + y), a):
+                plan.say(f"   - {line}")
+        return bool(bad)
+
     try:
-        check(dup, bench.run(dup, size, True)[0])
-        text, n1 = bench.run(new, size, True)
-        check(new, text)
-        guess = a.runs * (3 * first["wall"] + n1["wall"])
-        print(f"measuring{at}, roughly {max(1, round(guess))}s", file=sys.stderr, flush=True)
+        plan.say(f"measuring{at}, roughly {span(plan.left[size])} of the {span(plan.total())} in all")
         for _ in range(a.warmup - 1):
             for v in (old, dup, new):
-                check(v, bench.run(v, size, True)[0])
-        same, real = turns(old, dup), turns(old, new)
+                check(v, timed(bench, plan, v, size, True)[0])
+        same = turns(old, dup, look)
+        if hopeless:
+            seen, runs = hopeless[0], same[0] + same[1]
+            plan.left[size] = 0
+            r = {"kind": "NOISY", "by": a.metric, "noise": seen[a.metric], "early": len(same[0]), "output": truth, "wrong": wrong[0] if wrong else None,
+                 **{f"old_{k}": median(m[k] for m in runs) for k in ("wall", "cpu", "mem")}}
+            if a.metric == "wall":
+                r["no_cpu"] = f"its noise is {seen['cpu']:.0%}" if seen["busy"] else "the work isn't mostly one-core computing"
+            return r
+        real = turns(old, new)
+        plan.left[size] = 0
     except WrongOutput:
         return {"wrong": wrong[0]}
     pick = lambda runs, k: [max(m[k], 1e-6) for m in runs]
     med = {f"{who}_{k}": median(pick(g, k)) for who, g in zip(("old", "new"), real) for k in ("wall", "cpu", "mem")}
 
     def verdict(metric):
-        lo, _, hi = interval(*(pick(g, metric) for g in same), a.alpha)
-        noise = max(hi, 1 / lo) - 1
+        noise = noise_of(*same, metric, a.alpha)
         lo, mid, hi = interval(*(pick(g, metric) for g in real), a.alpha)
         kind = "NOISY" if noise > a.max_noise / 100 else judge(lo, mid, hi, noise, a.min_effect / 100)
         return {"by": metric, "kind": kind, "noise": noise, "lo": lo, "mid": mid, "hi": hi}
@@ -1085,6 +1239,13 @@ def show(size, r, a):
     head = "" if size is None else f"size {size}: "
     label = {"SAME": "NO REAL DIFFERENCE", "NOISY": "TOO NOISY", "FASTER?": "PROBABLY FASTER, only just past the limit",
              "SLOWER?": "PROBABLY SLOWER, only just past the limit"}.get(r["kind"], r["kind"])
+    if "early" in r:
+        print(f"{head}TOO NOISY, stopped after {2 * r['early']} of {4 * a.runs} timed runs. The new version was not timed")
+        print(f"   medians: wall {ms(r['old_wall'])}, CPU {ms(r['old_cpu'])} (old version only)")
+        print(f"   noise check: old against itself would still differ by up to {r['noise']:.0%} after all runs, limit {a.max_noise:g}%")
+        if "no_cpu" in r:
+            print(f"   CPU time can't stand in: {r['no_cpu']}")
+        return
     if "wall_noise" in r:
         label += f" by CPU time (wall time too noisy: {r['wall_noise']:.0%})"
     print(f"{head}{label}  new takes {r['mid']:.0%} of the old {r['by']} time (likely {r['lo']:.0%} to {r['hi']:.0%})")
@@ -1108,7 +1269,10 @@ def memory(r):
 
 def notes(sizes, res, startup, old, new, a):
     out = []
-    timed = list(zip(sizes, res))
+    timed = [(s, r) for s, r in zip(sizes, res) if "early" not in r]
+    if not timed:
+        return out
+    res = [r for _, r in timed]
     if any("wall_noise" in r for r in res):
         out.append("some verdicts use CPU time because wall time was too noisy. CPU time can't see waiting on disk, network or locks")
     for s, r in timed:
@@ -1176,6 +1340,7 @@ def main():
     ap.add_argument("--timeout", type=float, default=60, help="seconds for one run (default 60)")
     Safety.options(ap)
     a = ap.parse_args()
+    plan = Plan(a, time.monotonic())
 
     w = Path(a.workload).resolve()
     if not w.is_file() or w.suffix not in RUN:
@@ -1213,14 +1378,14 @@ def main():
 
     with safe.temp("speed-") as t:
         script = f"_nobluff_workload{w.suffix}"
-        vs = []
+        vs, longest = [], max(len(os.fsencode(x)) for x in (a.old, a.new))
         # Same-length folder names, because path length alone can shift timings.
         for label, folder, ref, files in (("old", "old", a.old, old_files), ("old", "dup", a.old, old_files), ("new", "new", a.new, new_files)):
             top = t / folder
             safe.copy(top, files) if ref == "working" else safe.git_copy(ref, top, files)
             add(safe, top, data)
             safe.target(top, sub / script).parent.mkdir(parents=True, exist_ok=True)
-            vs.append(Version(label, top, sub, t, safe))
+            vs.append(Version(label, top, sub, t, safe, ref, longest))
         old, dup, new = vs
         was, now = contents(old.root), contents(new.root)
         changed = {f for f in was.keys() | now.keys() if was.get(f) != now.get(f)}
@@ -1249,13 +1414,21 @@ def main():
                         got[v.label].append(m)
             startup = {k: {who: median(m[k] for m in got[who]) for who in got} for k in ("wall", "cpu")}
             print(f"start-up (size {a.startup_size}): old {ms(startup[a.metric]['old'])}, new {ms(startup[a.metric]['new'])}")
+        begun = {}
+        for s in sizes:  # all sizes first, so that the estimate covers the whole run
+            begun[s] = first_runs(bench, plan, old, dup, new, s, a)
+            if begun[s][1] and not a.keep_timing:
+                break
+        else:
+            each = a.warmup * 3 + a.runs * 4
+            plan.say(f"the whole run takes roughly {span(plan.total())}: {len(sizes)} size{'s' * (len(sizes) > 1)}, {each} runs each with warm-up. {span(time.monotonic() - plan.begun)} of it is done")
         res = []
-        for s in sizes:
-            r = measure(bench, old, dup, new, s, a)
+        for s in sizes if len(plan.left) == len(sizes) else [s]:  # wrong output at any size is reported at once
+            r = measure(bench, plan, old, dup, new, s, a, *begun[s]) if s in plan.left else {"wrong": begun[s][1][0]}
             if r["wrong"]:
                 print(f"\nWRONG OUTPUT{'' if s is None else f' at size {s}'}: the versions disagree, {r['wrong']}")
                 if not a.keep_timing:
-                    print("Stopped before timing this size. Fix this first, or time a workload where both agree. --keep-timing times it anyway.")
+                    print("Stopped before timing it. Fix this first, or time a workload where both agree. --keep-timing times it anyway.")
                     return 1
             show(s, r, a)
             res.append(r)
@@ -1277,7 +1450,14 @@ def main():
         return 1
     print(f"\n{line}\nOutput matched on every run.")
     if code == 2:
-        print("To get a clearer answer: close other work, use a longer workload, or raise --runs. Say how many times you ran it.")
+        noisy = [(s, r) for s, r in zip(sizes, res) if r["kind"] == "NOISY"]
+        print("What helps, most useful first:" if noisy else "To get a clearer answer: close other work, use a longer workload, or raise --runs"
+              f" (--runs {2 * a.runs} takes about {span(sum(map(plan.round, sizes)) * 2 * a.runs)}). Say how many times you ran it.")
+        if noisy:
+            s, r = noisy[-1]
+            for line in advice(plan, s, r["noise"], r["old_wall"], a):
+                print(f"   - {line}")
+            print("Say how many times you ran it.")
     return code
 
 

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"  # the scripts under test must leave nothing in the pack
@@ -20,6 +21,26 @@ BUGGY = "def total(prices):\n    t = 0\n    for p in prices[1:]:\n        t += p
 FIXED = BUGGY.replace("prices[1:]", "prices")
 OLD_TEST = "import unittest\nfrom shop import total\nclass T(unittest.TestCase):\n    def test_empty(self):\n        self.assertEqual(total([]), 0)\n"
 NEW_TEST = OLD_TEST + "    def test_first(self):\n        self.assertEqual(total([5, 1]), 6)\n"
+
+
+class Together(unittest.TestSuite):
+    """A few tests at a time, because each one waits for processes of its own."""
+
+    def run(self, result, debug=False):
+        def one(test):
+            r = unittest.TestResult()
+            test.run(r)
+            return r
+        with ThreadPoolExecutor(min(4, 1 + (os.cpu_count() or 1))) as pool:
+            for r in pool.map(one, list(self)):
+                result.testsRun += r.testsRun
+                for kind in ("failures", "errors", "skipped"):
+                    getattr(result, kind).extend(getattr(r, kind))
+        return result
+
+
+def load_tests(loader, suites, pattern):
+    return Together(t for s in suites for t in s)
 
 
 class Base(unittest.TestCase):
@@ -84,7 +105,7 @@ class Unittest(Base):
         out = self.prove(1)
         self.assertIn("NOT PROVEN", out)
         self.assertIn("New here: tests.test_shop.T.test_zero", out)
-        self.assertEqual(out.count("on the old code"), 1)
+        self.assertEqual(out.count("on the old code too"), 1)
 
     def test_import_error_is_not_proof(self):
         self.write({"shop.py": FIXED + "def helper():\n    return 1\n", "tests/test_shop.py": NEW_TEST.replace("import total", "import total, helper")})
@@ -405,6 +426,125 @@ exit $code
         self.assertIn("--good commit is not good", out)
 
 
+class FieldTrials(Base):
+    """Things that misled people on real projects."""
+
+    def test_partly_fixed_lists_both_kinds(self):
+        test = NEW_TEST + "    def test_none(self):\n        self.assertEqual(total(None), 0)\n"
+        self.commit({"shop.py": BUGGY.replace("t = 0", "t = 0\n    len(prices)"), "tests/__init__.py": ""})
+        self.write({"shop.py": FIXED.replace("t = 0", "t = 0\n    len(prices)"), "tests/test_shop.py": test})
+        out = self.prove(1)
+        self.assertIn("PARTLY FIXED: 1 test(s) went from failing to passing, 1 still fail(s)", out)
+        now, both = out.split("Now passing:")[1].split("Failing on both versions:")
+        self.assertIn("test_first", now)
+        self.assertIn("1 != 6", now)
+        self.assertIn("test_none", both)
+        self.assertNotIn("test_empty", now + both)
+        self.assertNotIn("\nNOT FIXED", out)
+
+    def test_left_out_file_is_not_blamed_on_the_project(self):
+        key = "-----BEGIN " + "PRIVATE KEY-----\nx\n"
+        use = ("import unittest\nclass C(unittest.TestCase):\n    def test_cert(self):\n        open('conf/server.key').close()\n"
+               "    def test_other(self):\n        open('conf/other.txt').close()\n")
+        self.commit({"shop.py": BUGGY, "tests/__init__.py": "", "tests/test_shop.py": OLD_TEST, "tests/test_cert.py": use, "conf/server.key": key})
+        self.write({"shop.py": FIXED, "tests/test_shop.py": NEW_TEST})
+        out = self.prove(2, suite=True)
+        self.assertRegex(out, r"NOT CHECKED: \S*test_cert\n +needs conf/server.key, which this script left out")
+        self.assertRegex(out, r"was failing before the fix: \S*test_other")
+        self.assertIn("Run again with --keep-file conf/server.key.", out)
+        out = self.prove(0, "--keep-file", "conf/server.key", suite=True)
+        self.assertNotIn("test_cert\n", out)
+
+    @unittest.skipUnless(HAS_PYTEST, "pytest not installed")
+    def test_old_parametrised_tests_are_not_new(self):
+        old = "import pytest\nfrom shop import total\n@pytest.mark.parametrize('x', ['8.8.8.8.8', 'a/b', 'c d'])\ndef test_invalid(x):\n    assert x\n"
+        self.commit({"shop.py": BUGGY, "test_shop.py": old})
+        self.write({"shop.py": FIXED, "test_shop.py": old + "def test_added():\n    assert total([]) == 0\ndef test_bug():\n    assert total([5]) == 5\n"})
+        out = self.prove(0, cmd=f"{PY} -m pytest")
+        self.assertIn("New here: test_shop.py::test_added.", out)
+
+    @unittest.skipUnless(HAS_PYTEST, "pytest not installed")
+    def test_parameter_that_holds_the_folder_of_the_copy(self):
+        self.commit({"shop.py": BUGGY})
+        self.write({"shop.py": FIXED, "test_shop.py": "import pytest\nfrom shop import total\n@pytest.mark.parametrize('x', [__file__])\ndef test_p(x):\n    assert total([5]) == 5\n"})
+        self.assertIn("SHOWN by 1", self.prove(0, cmd=f"{PY} -m pytest"))
+
+    def test_added_lines_are_not_edits(self):
+        block = "describe('%s', () => {\n  it('works', () => {\n    const app = make('%s')\n    expect(app.go()).toBe(1)\n  })\n"
+        end = "})\n\n"
+        js = block % ("one", "one") + end + block % ("two", "two") + end
+        added = block % ("one", "one") + "\n  it('is new', () => {\n    const app = make('x')\n    expect(app.go()).toBe(2)\n  })\n" + end + block % ("zero", "zero") + end + block % ("two", "two") + end
+        self.commit({"f.js": "1", "f.test.js": js + "// last\n", "shop.py": BUGGY, "test_shop.py": OLD_TEST})
+        self.write({"f.js": "2", "f.test.js": added + "// changed\n"})  # one line outside the tests is edited
+        out = self.tool("prove", "--old", "HEAD", "--cmd", f"{PY} -c pass", "--no-suite", "--repeat", "1", "--expect", "x")
+        self.assertNotIn("were edited", out)
+
+    def test_edits_are_only_shown_for_tests_that_run(self):
+        self.commit({"shop.py": BUGGY, "test_shop.py": OLD_TEST})
+        self.write({"shop.py": FIXED, "test_shop.py": OLD_TEST.replace("total([]), 0", "total([]), 0.0")})
+        with tempfile.TemporaryDirectory() as d:
+            mine = Path(d, "test_mine.py")
+            mine.write_text(NEW_TEST)
+            out = self.prove(0, "--tests", str(mine))
+            self.assertNotIn("were edited", out)
+            self.assertNotIn("edited; see the warning", out)
+            self.assertIn("existing tests that this change edits", self.prove(0, "--tests", str(mine), suite=True))
+
+    VP = f"""#!{PY}
+import json, os, sys
+args = sys.argv[1:]
+if args[0] == "vp": args = args[1:]
+if args.count("--run") > 1:
+    print("file:///x/cac.js:592")
+    print("Error: Expected a single value for option \\"--run\\", received [true, true]")
+    print("\\n".join("    at parse (file:///x/cac.js:%d:9)" % i for i in range(9)) + "\\n\\nNode.js v22.0.0")
+    sys.exit(1)
+old = "slice" in open("shop.js").read()
+print(" RUN  v5.0.1 /x\\n\\nstderr | Cannot find module 'x', as this test wants\\n Test Files  1 " + ("failed" if old else "passed") + " (1)")
+print("      Tests  4 passed (4)")
+for a in args:
+    if a.startswith("--outputFile="):
+        json.dump({{"testResults": [{{"name": os.path.realpath("shop.test.js"), "status": "x", "assertionResults": [{{"fullName": "shop adds", "title": "adds",
+            "status": "failed" if old else "passed", "failureMessages": ["AssertionError: expected 1 to be 6"] if old else []}}]}}]}}, open(a[13:], "w"))
+sys.exit(old)
+"""
+
+    def vite(self, script="vp test --run"):
+        self.commit({"shop.js": "x.slice(1)", "package.json": json.dumps({"scripts": {"test": "tsc && npm run unit", "unit": script}})})
+        self.write({"shop.js": "x", "shop.test.js": "it('adds', () => {})"})
+        tools = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tools, True)
+        for n in ("vp", "npx", "hidden"):
+            (tools / n).write_text(self.VP)
+            (tools / n).chmod(0o755)
+        (tools / "npm").write_text("#!/bin/sh\nshift\n[ \"$1\" = -- ] && shift\nexec vp test --run \"$@\"\n")
+        (tools / "npm").chmod(0o755)
+        return {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+
+    def test_vitest_behind_wrappers_and_scripts(self):
+        env = self.vite()
+        for cmd in ("npx vp test --run", "npm test"):
+            out = self.prove(0, cmd=cmd, env=env)
+            self.assertIn("reading results as: vitest", out, cmd)
+            self.assertIn("expected 1 to be 6", out, cmd)
+        out = self.prove(2, cmd="hidden go", env=env)
+        self.assertIn("Run again with --kind vitest", out)
+        self.assertNotIn("do not run on the new code either", out)
+        self.assertIn("SHOWN", self.prove(0, "--kind", "vitest", cmd="hidden go --run", env=env))
+
+    def test_message_of_the_tool_is_shown(self):
+        out = self.prove(2, "--kind", "vitest", cmd="hidden go --run --run", env=self.vite())
+        self.assertIn('The tool said: Error: Expected a single value for option "--run"', out)
+
+    def test_progress_comes_out_while_it_works(self):
+        self.commit({"shop.py": BUGGY, "test_shop.py": OLD_TEST})
+        self.write({"shop.py": FIXED, "test_shop.py": NEW_TEST})
+        out = self.prove(0, suite=True)
+        for text in ("copying both versions", "new tests on the new code, run 1 of 1", "new tests on the old code, run 1 of 1", "whole suite on the new code"):
+            self.assertRegex(out, r"(?m)^\[\d+m\d\ds\] " + text)
+        self.assertLess(out.index("Fails on the old code"), out.index("whole suite on the new code"))
+
+
 class SuiteThatNeverRan(Base):
     def setUp(self):
         super().setUp()
@@ -457,7 +597,7 @@ class Safe(Base):
         self.assertEqual((os.listdir(far), os.listdir(self.dir / "real")), ([], ["in.txt"]))
         self.assertRegex(out, r"Left out 2 links that point outside the project: data, extra/out")
         self.assertIn("Left out files that may hold secrets: .env (", out)
-        self.assertRegex(out, r"Not passed to the code being run: .*AA_API_KEY.*AA_URL")
+        self.assertRegex(out, r"variables? that may be logins|Not passed to the code being run")
         self.assertNotIn("hush", out)
 
     def test_too_big_to_copy(self):

@@ -5,12 +5,12 @@
 | Left out | To change it |
 |---|---|
 | Links whose target is outside the project | No option. Copy the needed files into the project, or create them in the script that runs |
-| Files with logins: `.env*` and `*.env` (not examples), `.netrc`, `.pgpass`, `.pypirc`, `id_rsa` and similar, `.npmrc` with a token | `--with-env-file` |
+| Files with logins: `.env*` and `*.env` (not examples), `.netrc`, `.pgpass`, `.pypirc`, `id_rsa` and other private keys, `.npmrc` with a token. Keys that git tracks inside a test or fixture folder are copied | `--keep-file PATH` for one, `--with-env-file` for all |
 | Variables that look like credentials or live services, or hold a login | `--env NAME=VALUE` for a test value, or `--keep-env NAME` |
 | Variables that name a data file or SQLite database outside the project | `--env NAME=VALUE` with a test file |
 | `.git`, `.nobluff`, caches, pipes, sockets and devices | No option |
 
-The script prints the names it left out, never the values. A line such as "PAYMENT_API_KEY is used by this project and was left out" matters most: give it a test value. If a run fails and its output names a variable that was left out, the result is "could not check" and not a bug. Prefer `--env`. Ask the user before `--with-env-file` or `--keep-env`: the code then gets their real credentials.
+Of the variables it left out, the script prints the number and names those that the project's own code uses, never the values. `--show-env` lists them all. A line such as "PAYMENT_API_KEY is used by this project and was left out" matters most: give it a test value. If a run fails and its output names a variable that was left out, the result is "could not check" and not a bug. Prefer `--env`. Ask the user before `--with-env-file` or `--keep-env`: the code then gets their real credentials.
 
 Variables that hold the project's path, such as `PATH` entries, point at the copy instead. Links inside the project stay links and point into the copy. Submodules are copied.
 

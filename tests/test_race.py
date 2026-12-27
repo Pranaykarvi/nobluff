@@ -53,7 +53,7 @@ class Race(Base):
         (lane / "app.py").write_text("x = 1\n"); (lane / "later").symlink_to(out)
         self.w(".nobluff/h/a.py", "import os\nassert not os.path.lexists('later') and not os.path.exists('.env') and 'MY_PAT' not in os.environ\nopen('inner/v.txt', 'w').write('changed')\n")
         os.environ["MY_PAT"] = "x"; self.addCleanup(os.environ.pop, "MY_PAT")
-        self.r(RACE, "seal", "g", ".nobluff/h"); said = self.r(RACE, "score", "g", "-v"); self.assertIn("later", said); self.assertIn("MY_PAT", said)
+        self.r(RACE, "seal", "g", ".nobluff/h"); said = self.r(RACE, "score", "g", "-v", "--show-env"); self.assertIn("later", said); self.assertIn("MY_PAT", said)
         self.assertEqual((lane / "sub/v.txt").read_text(), "keep")
         self.r(RACE, "patch", "g", "l1"); patch = (self.d / ".nobluff/g-l1.patch").read_text(); self.assertIn("app.py", patch)
         for n in ("data", ".env", "inner"): self.assertNotIn(f"a/{n}", patch)

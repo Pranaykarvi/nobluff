@@ -8,7 +8,6 @@ It runs in a temporary copy of the current folder.
 Exit 0: every rule held on every case. 1: a rule broke. 2: could not check."""
 import argparse
 import ast
-import asyncio
 import base64
 import builtins
 import bisect
@@ -33,6 +32,7 @@ import tempfile
 import time
 import tokenize
 import traceback
+import unicodedata
 import types
 import zlib
 from pathlib import Path
@@ -711,6 +711,7 @@ def run(fn, *args):
         async def wait():
             return await out
         STATE.wrapped.append(id(real))
+        import asyncio  # slow to load, and few specs need it
         out = asyncio.run(wait())
     if isinstance(out, collections.abc.Iterator):
         STATE.wrapped.append(id(real))
@@ -1059,18 +1060,38 @@ RUN_MINI = '''def run(fn, *args):
 '''
 
 
+def home(fn):
+    """(module, name) that a function can be imported from, with no module for one defined in the spec, or None."""
+    module, name = getattr(fn, "__module__", None), getattr(fn, "__qualname__", "")
+    if not module or not name.isidentifier() or getattr(sys.modules.get(module), name, None) is not fn:
+        return None
+    return (None if module == "nobluff_spec" else module), name
+
+
+class NoTest(Exception):
+    """Why no test can be written."""
+
+
 def make_test(p, values, fail, spec_path, seconds, remote, wrapped):
-    """The parts of a test for this failure, for join_tests, or None when one cannot be written."""
+    """The parts of a test for this failure, for join_tests. Raises NoTest when one cannot be written."""
     src = Path(spec_path).read_text(encoding="utf-8")
     tree = ast.parse(src)
     seg = lambda n: ast.get_source_segment(src, n)
     lits = [literal(v) for v in values]
-    if not all(ok for _, ok in lits) or sum(len(t) for t, _ in lits) > 4000:
-        return None
+    odd = next((v for v, (_, ok) in zip(values, lits) if not ok), None)
+    if not all(ok for _, ok in lits):
+        raise NoTest(f"the input holds a {type(odd).__name__} that can't be written as code")
+    if sum(len(t) for t, _ in lits) > 4000:
+        raise NoTest("the input is too long to print")
     nodes, uses = {}, set()
     taken = {getattr(x, "name", None) or getattr(x, "id", None) for n in tree.body for x in ast.walk(n)
              if isinstance(x, (ast.FunctionDef, ast.alias)) or isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
     named = {h: h + "_value" if h in taken else h for h in ("same", "plain", "run")}
+    firm = {x for n in tree.body if not isinstance(n, (ast.For, ast.While)) for x in
+            ([a.asname or a.name.split(".")[0] for a in n.names] if isinstance(n, (ast.Import, ast.ImportFrom)) else [n.name] if hasattr(n, "name")
+             else [y.id for y in ast.walk(n) if isinstance(y, ast.Name) and isinstance(y.ctx, ast.Store)])}
+    loose = ({x.id for x in ast.walk(tree) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)} | {x.arg for x in ast.walk(tree) if isinstance(x, ast.arg)}) - firm
+    loose |= {x.id for n in ast.walk(tree) if isinstance(n, (ast.For, ast.comprehension)) for x in ast.walk(n.target) if isinstance(x, ast.Name)}
     if p.kind != "prop":
         for n in ast.walk(tree):
             f = getattr(n, "func", None)
@@ -1078,12 +1099,22 @@ def make_test(p, values, fail, spec_path, seconds, remote, wrapped):
                 try:
                     nodes = inspect.signature(globals()[p.kind]).bind(*n.args, **{k.arg: k.value for k in n.keywords}).arguments
                 except TypeError:
-                    return None
+                    raise NoTest(f"the call to b.{p.kind} passes its arguments with * or **")
         if not nodes:
-            return None
+            raise NoTest(f"the call to b.{p.kind} was not found in the spec")
+    fixed = {}  # a loop variable or a parameter in the spec means nothing in a test
 
     def role(r):
         n = nodes[r]
+        if isinstance(n, ast.Name) and n.id in loose:
+            found = home(p.roles.get(r))
+            if not found:
+                raise NoTest(f"{n.id!r} is a loop variable or a parameter in the spec, and its function can't be imported by name")
+            module, name = found
+            if module:
+                fixed[name] = module
+            uses.add(name)
+            return name
         uses.update(x.id for x in ast.walk(n) if isinstance(x, ast.Name))
         t = seg(n)
         return f"({t})" if isinstance(n, ast.Lambda) else t
@@ -1198,6 +1229,13 @@ def make_test(p, values, fail, spec_path, seconds, remote, wrapped):
                 elif isinstance(x, (ast.Import, ast.ImportFrom)):
                     for a in x.names:
                         top[(a.asname or a.name).split(".")[0]] = n
+    for name, module in fixed.items():
+        have = top.get(name)
+        if have is None:
+            node = ast.parse(f"from {module} import {name}").body[0]
+            top[name], node.lineno = node, 0
+        elif not isinstance(have, (ast.Import, ast.ImportFrom)):
+            raise NoTest(f"the spec has another thing called {name!r}")
     code = "\n".join(setup + body)
     uses |= {x.id for x in ast.walk(ast.parse("def f():\n" + "\n".join("    " + c for c in code.splitlines()))) if isinstance(x, ast.Name)}
     params = {x.arg for x in ast.walk(tree) if isinstance(x, ast.arg)} | set(names)
@@ -1224,8 +1262,22 @@ def make_test(p, values, fail, spec_path, seconds, remote, wrapped):
             helpers.add(name)
             keep += [n for n in stars if n not in keep]
     keep.sort(key=lambda n: n.lineno)
+    if p.kind == "prop":
+        codes = [getattr(inspect.unwrap(p.roles["fn"]), "__code__", None)] if "fn" in p.roles else []
+        asked = set()
+        for c in filter(None, codes):
+            codes += [x for x in c.co_consts if isinstance(x, types.CodeType)]
+            asked |= set(c.co_names)
+    else:
+        asked = {x.id for r in p.roles for x in ast.walk(nodes[r]) if isinstance(x, ast.Name)} - set(fixed)
+    lost = sorted(helpers & loose & asked)
+    if lost:
+        raise NoTest(f"the rule uses {', '.join(lost)}, a loop variable or parameter of the spec, inside a lambda or an expression")
     parts = []
     for n in keep:
+        if n.lineno == 0:
+            parts.append(f"from {n.module} import {n.names[0].name}")
+            continue
         first = min([n.lineno] + [d.lineno for d in getattr(n, "decorator_list", [])])
         lines = src.splitlines()[(n.lineno if getattr(n, "name", "") == p.bound else first) - 1:n.end_lineno]
         parts.append("\n".join(lines))
@@ -1234,7 +1286,7 @@ def make_test(p, values, fail, spec_path, seconds, remote, wrapped):
         | {h for h, n in named.items() if n in uses}
     need, order = set(used) & (set(MINI) | {"same", "plain", "run"}), []
     if used & {"ints", "floats", "text", "lists", "pick", "one_of", "prop"}:
-        return None
+        raise NoTest("the property uses a generator inside its body")
     if "command" in need or "plain" in need:
         need |= {"wire", "unwire"}
     for h in ("wire", "unwire", "plain", "same", "run", "command", "assume", "tag"):
@@ -1421,9 +1473,11 @@ def worker(spec, root):
         if q["op"] == "test":
             try:
                 out["test"] = make_test(p, values, q["fail"], spec, q["seconds"], *q["flags"])
-            except Exception:
+            except NoTest as e:
+                out["why"] = str(e)
+            except Exception as e:
                 traceback.print_exc()
-                out["test"] = None
+                out["why"] = f"this script could not turn the rule into code ({type(e).__name__}: {e})"
         out["flags"] = [STATE.remote, [r for r, f in p.roles.items() if id(f) in STATE.wrapped]]
         send(out)
 
@@ -1436,7 +1490,12 @@ class Fatal(Exception):
 
 class Runner:
     def __init__(self, safe, python, spec, root, timeout, tmp, env):
-        self.cmd = [python, os.path.realpath(__file__), "--worker", spec, root]
+        # The worker starts again after every hang or crash, so compile this file only once.
+        me, ready = os.path.realpath(__file__), os.path.join(tmp, "breakit.pyc")
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run([python, "-c", "import sys, py_compile; py_compile.compile(sys.argv[1], sys.argv[2], doraise=True)", me, ready],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        self.python, self.cmd = python, [python, ready if os.path.isfile(ready) else me, "--worker", spec, root]
         self.safe, self.root, self.timeout, self.p, self.buf, self.heard = safe, root, timeout, None, b"", []
         self.err = open(os.path.join(tmp, "stderr"), "w+b")
         self.env = {**env, "PYTHONHASHSEED": "0"}
@@ -1463,7 +1522,7 @@ class Runner:
         if d.get("r") in ("hang", "died"):
             raise Fatal(f"the spec {'took over 60 seconds to load' if d['r'] == 'hang' else 'ended Python while loading'}\n{self.tail()}")
         if "stop" in d:
-            raise Fatal(d["stop"])
+            raise Fatal(d["stop"] + python_hint(d["stop"], self.cmd[0]))
         self.props = d["props"]
 
     def read(self, timeout, phase="P"):
@@ -1557,6 +1616,28 @@ def shrink(best, test, seconds):
         history.append(best)
         return True
 
+    def digits():
+        """Numbers written in text: 100000 becomes 90000 when that still fails. Taking out one digit alone would not."""
+        nought = _RANK["0"]
+        for i in range(1, len(best)):
+            c = best[i]
+            if best[i - 1] == 1 and type(c) is int and 127 < c < 0x110000 and unicodedata.digit(chr(c), None) is not None:
+                attempt(best[:i] + [nought + unicodedata.digit(chr(c))] + best[i + 1:])
+        is_digit = lambda k: k + 1 < len(best) and best[k] == 1 and type(best[k + 1]) is int and nought <= best[k + 1] <= nought + 9
+        i = 0
+        while i < len(best) and time.monotonic() < stop_at:
+            n = 0
+            while is_digit(i + 2 * n):
+                n += 1
+            if n > 1:
+                put_ = lambda text_: best[:i] + [x for d in text_ for x in (1, nought + int(d))] + best[i + 2 * n:]
+                if attempt(put_("9" * (n - 1))):
+                    n -= 1
+                    any(attempt(put_(str(d) + "0" * (n - 1))) for d in range(1, 9))
+                    any(attempt(put_("9" * k + "0" * (n - k))) for k in range(1, n))
+                    continue
+            i += 2 * n or 1
+
     def lower(places):
         """Reduce the equal numbers at these places together."""
         at = lambda v: [v if i in places else c for i, c in enumerate(best)]
@@ -1642,6 +1723,7 @@ def shrink(best, test, seconds):
                 elif c:
                     lower({i})
                 i += 1
+            digits()
             for i in range(len(best) - 1):
                 if i + 1 < len(best) and weight(best[i + 1]) < weight(best[i]):
                     attempt(best[:i] + [best[i + 1], best[i]] + best[i + 2:])
@@ -1677,6 +1759,9 @@ class Safety:
     ENV_FILE = re.compile(r"(?!.*[.-](?:example|sample|template)$|(?:example|sample|template)\.env$)(?:\.env(?:rc)?(?:[.-].+)?|service[-_]?accounts?\b.*\.json|.+\.env|\.dev\.vars(?:\..+)?"
                           r"|[._]netrc|\.pypirc|\.pgpass|\.git-credentials|id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?)$", re.I)
     CI = re.compile(r"\.(?:md|rst|txt|lock)$|(?:^|[.-])(?:lock|ci|travis|pipelines?|shrinkwrap)\.(?:json|ya?ml)$|^(?:go\.sum|Jenkinsfile|docs?|\.github|\.gitlab|\.circleci|\.buildkite)$", re.I)
+    TESTS = re.compile(r"_*(tests?|testing|test[-_]?data|specs?|fixtures?)_*$", re.I)
+    TEST_FILE = re.compile(r"^(test_.*|conftest)\.py$|[._-](test|spec)s?\.\w+$", re.I)
+    ASIDE = {"script", "scripts", "ci", "example", "examples", "benchmark", "benchmarks"}
     WORDS = set("KEY KEYS APIKEY TOKEN SECRET SECRETS PASSWORD PASSWORDS PASSWD PASS PWD PASSPHRASE PAT CRED CREDS CREDENTIAL CREDENTIALS "
                 "DSN AUTH ASKPASS PRIVATE SALT JWT BEARER SK WEBHOOK KUBECONFIG TOKENS PASSCODE".split())
     GLUED = re.compile(r"(?<!COM)(?<!BY)(?<!TRES)PASS$|CONN(ECTION)?_?STR(ING)?$|SECRETKEYBASE$|(PASSCODE|PASSWORD|PASSWD|PWD|SECRET|TOKEN)$|(API|SECRET|SSH|ACCESS|PRIVATE|SIGNING|ENCRYPTION|CRYPT|AUTH|MASTER|SERVICE|HOST|GPG|DEPLOY|LICENSE|CLIENT|APP)KEY$")
@@ -1708,8 +1793,10 @@ class Safety:
                 self.fail(f"--env needs NAME=VALUE: {x}")
             self.given.update([x.split("=", 1)])
         self.with_env, self.big, self.said = opt("with_env_file", False), opt("big", False), set()
+        self.show_env, self.tracked = opt("show_env", False), None
+        self.keep_files = [self.inside(x, "--keep-file", link_ok=True) for x in opt("keep_file", [])]
         self.keep_home, self.git_user, self.deps, self.sites = opt("keep_home", False), None, None, {}
-        self.dropped = {}  # name: "login" or "file"
+        self.kept, self.dropped = set(), {}  # name: "login" or "file"
         self.names = {self.root, os.path.abspath(root)}  # every way the project's path is written
         typed = os.environ.get("PWD", "")
         if os.path.isabs(typed) and self.under(os.path.realpath(typed), self.root):
@@ -1744,7 +1831,9 @@ class Safety:
                 parser.add_argument(*a, **k)
         add("--env", action="append", default=[], metavar="NAME=VALUE", help="set a variable for the code being run")
         add("--keep-env", action="append", default=[], metavar="NAME", help="pass on a variable that looks like a login or a live service")
+        add("--show-env", action="store_true", help="list every variable that is not passed on")
         if copies:
+            add("--keep-file", action="append", default=[], metavar="PATH", help="copy this file even though it may hold a secret")
             add("--with-env-file", action="store_true", help="also copy .env files, .netrc and other files with logins")
             add("--leave-out", action="append", default=[], metavar="PATH", help="a file or folder to leave out of the copies")
             add("--keep-home", action="store_true", help="let the code use your real home folder instead of an empty temporary one")
@@ -1757,7 +1846,7 @@ class Safety:
         if fresh:
             shown = [x.encode("utf-8", "backslashreplace").decode().replace("\n", "\\n") for x in fresh[:20]]
             if len(fresh) == 1:
-                start = start.replace("links that point", "link that points").replace("submodules that are", "submodule that is")
+                start = start.replace("links that point", "link that points").replace("submodules that are", "submodule that is").replace("test keys that git tracks", "test key that git tracks")
             print(start.replace("#", str(len(fresh))) + ", ".join(shown)
                   + (f" and {len(fresh) - 20} more" if len(fresh) > 20 else "") + end, file=sys.stderr, flush=True)
 
@@ -1831,19 +1920,35 @@ class Safety:
         """Installed packages, which are linked and not copied."""
         return os.path.basename(path) == "node_modules" and os.path.isdir(path) or os.path.isfile(os.path.join(path, "pyvenv.cfg"))
 
-    def left_out(self, rel, secret, read=None):
-        """read returns the text of the file, for the few that hold a login only sometimes."""
+    def left_out(self, rel, secret, read=None, tracked=False):
+        """read returns the text of the file, for the few that hold a login only sometimes. tracked: known to be in git."""
         parts, low = rel.split(os.sep), rel.lower()
-        text = read() if read and not self.with_env and re.search(r"(^|/)\.(npmrc|yarnrc(\.yml)?)$|\.(key|pem)$", low) else ""
-        if not self.with_env and (re.search(r"(^|/)\.(aws/credentials|kube/config|docker/config\.json)$", low)
-                                  or re.search(r"(?i)_auth|authtoken|_password" if low.endswith(("rc", ".yml")) else r"-----BEGIN [A-Z ]*PRIVATE KEY", text)):
-            secret.add(rel)
+        if self.SKIP & set(parts) or any(self.under(rel, x) for x in self.leave):
             return True
-        for i, n in enumerate(parts):
-            if self.ENV_FILE.match(n) and not self.with_env:
-                secret.add(os.sep.join(parts[:i + 1]))
-                return True
-        return bool(self.SKIP & set(parts)) or any(self.under(rel, x) for x in self.leave)
+        if self.with_env or any(self.under(rel, x) or self.under(x, rel) for x in self.keep_files):
+            return False
+        text = read() if read and re.search(r"(^|/)\.(npmrc|yarnrc(\.yml)?)$|\.(key|pem)$", low) else ""
+        found = next((os.sep.join(parts[:i + 1]) for i, n in enumerate(parts) if self.ENV_FILE.match(n)), None)
+        if re.search(r"(^|/)\.(aws/credentials|kube/config|docker/config\.json)$", low) or re.search(
+                r"(?i)_auth|authtoken|_password" if low.endswith(("rc", ".yml")) else r"-----BEGIN [A-Z ]*PRIVATE KEY", text):
+            found = rel
+        if found == rel and re.search(r"\.(key|pem)$|(^|/)id_\w+$", low) and any(self.TESTS.match(n) for n in parts[:-1]) and (tracked or self._is_tracked(rel)):
+            self.kept.add(rel)
+            return False
+        if found:
+            secret.add(found)
+        return bool(found)
+
+    def _is_tracked(self, rel):
+        if self.tracked is None:
+            with contextlib.suppress(OSError):
+                r = subprocess.run(["git", "ls-files", "-z"], cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self.tracked = set(os.fsdecode(r.stdout).split("\0"))
+        return rel in (self.tracked or ())
+
+    def _say_secrets(self, secret):
+        self.say("Left out files that may hold secrets: ", secret, " (--with-env-file copies them, --keep-file PATH copies one)")
+        self.say("Copied # test keys that git tracks: ", self.kept)
 
     @staticmethod
     def _start_of(path):
@@ -1877,7 +1982,7 @@ class Safety:
                     dirs.remove(n)
                 if kind:
                     out.append((kind, rel, size))
-        self.say("Left out files that may hold secrets: ", secret, " (--with-env-file copies them)")
+        self._say_secrets(secret)
         self.deps = [x for x in out if x[0] == "deps"]
         return out
 
@@ -1897,7 +2002,7 @@ class Safety:
             info, name = line.split("\t", 1)
             _, kind, sha, size = info.split()
             rel = os.path.join(base, name)
-            if self.left_out(rel, found, lambda: self._git("cat-file", "blob", sha, cwd=home)):
+            if self.left_out(rel, found, lambda: self._git("cat-file", "blob", sha, cwd=home), tracked=True):
                 continue
             if kind != "commit":
                 out.append(("file", rel, int(size) if size.isdigit() else 0))
@@ -1908,7 +2013,7 @@ class Safety:
             else:
                 out += [("module " + sha, rel, 0), *self.git_files(sha, rel, found)]
         if secret is None:
-            self.say("Left out files that may hold secrets: ", found, " (--with-env-file copies them)")
+            self._say_secrets(found)
         return out
 
     def check_size(self, plans):
@@ -2190,12 +2295,7 @@ class Safety:
         fresh = {k: v for k, v in fresh.items() if k not in self.dropped}
         self.dropped.update(fresh)
         if fresh:
-            used = self._used(fresh)
-            for n in sorted(used)[:5]:
-                self.say("", [n], " is used by this project and was left out. " + self.hint.replace("{name}", n))
-            rest = {k for k in fresh if k not in sorted(used)[:5]}
-            self.say("Not passed to the code being run: ", [k for k in rest if fresh[k] == "login"], " (--keep-env NAME passes one on)")
-            self.say("Not passed on, because they name real files outside the project: ", [k for k in rest if fresh[k] == "file"], " (--env NAME=VALUE sets a test file)")
+            self._say_dropped(fresh)
         inside = os.path.realpath(copy) != self.root
         path = [*(self._imports(copy) if inside else []), cwd, os.path.join(cwd, "src")]
         env.update(self._home(os.path.realpath(copy), env) if inside else {})
@@ -2205,12 +2305,27 @@ class Safety:
         env.update((k, self.rewrite(v, copy)) for k, v in self.given.items())
         return {**env, "PYTHONPATH": os.pathsep.join(path), "PYTHONDONTWRITEBYTECODE": "1", "PWD": cwd, **({"NOBLUFF_COPY": os.path.realpath(copy)} if inside else {}), **more}
 
+    def _say_dropped(self, fresh):
+        """One line, naming only what the project's own code reads. missing() finds the ones that matter to a failure."""
+        used, count = sorted(self._used(fresh)), f"{len(fresh)} variable{'s' * (len(fresh) > 1)}"
+        if self.show_env:
+            self.say("Not passed to the code being run: ", [k for k in fresh if fresh[k] == "login"], " (--keep-env NAME passes one on)")
+            self.say("Not passed on, because they name real files outside the project: ", [k for k in fresh if fresh[k] == "file"], " (--env NAME=VALUE sets a test file)")
+        more = "" if self.show_env else f" ({count} left out in all; --show-env lists them)"
+        if used:
+            names = ", ".join(used[:5]) + (f" and {len(used) - 5} more" if len(used) > 5 else "")
+            self.say("", [names], (" is used by this project and was left out. " if len(used) == 1 else " are used by this project and were left out. ") + self.hint.replace("{name}", used[0]) + more)
+        elif not self.show_env:
+            print(f"Left out {count} that may be logins or name real data (--show-env lists them)", file=sys.stderr, flush=True)
+
     def _used(self, names):
-        """The names that appear in the project's own files. A quick text search that gives up after two seconds."""
+        """The names that the project's own code mentions; in tests, only where they are read. A quick text search that gives up after two seconds."""
         found, end = set(), time.monotonic() + 2
+        read = re.compile(rb"(?:environ\w*|getenv|process\.env|\bENV|LookupEnv)[^\w\n]{0,4}(?:get|fetch|pop)?[^\w\n]{0,4}(\w+)")
         search = re.compile(rb"(?<![A-Za-z0-9_])(?:" + b"|".join(re.escape(os.fsencode(n)) for n in names) + rb")(?![A-Za-z0-9_])")
         for folder, dirs, files in os.walk(self.root):
-            dirs[:] = [d for d in dirs if d not in self.SKIP and not self.CI.search(d) and not self.is_deps(os.path.join(folder, d))]
+            tests = any(self.TESTS.match(x) for x in os.path.relpath(folder, self.root).split(os.sep))
+            dirs[:] = [d for d in dirs if d not in self.SKIP and d.lower() not in self.ASIDE and not self.CI.search(d) and not self.is_deps(os.path.join(folder, d))]
             for n in files:
                 p = os.path.join(folder, n)
                 if self.CI.search(n):
@@ -2220,7 +2335,11 @@ class Safety:
                 with contextlib.suppress(OSError):
                     if os.path.isfile(p) and os.path.getsize(p) < 10 ** 6 and not self.ENV_FILE.match(n):
                         with open(p, "rb") as f:
-                            found.update(os.fsdecode(m) for m in search.findall(f.read()))
+                            text = f.read()
+                            seen = {os.fsdecode(m) for m in search.findall(text)}
+                            if seen and (tests or self.TEST_FILE.search(n)):
+                                seen &= {os.fsdecode(m) for m in read.findall(text)}
+                            found |= seen
         return found
 
     def missing(self, *texts):
@@ -2440,6 +2559,30 @@ def spoiled_by(safe, *texts):
     return bool(names)
 
 
+def own_python(given, root, fail):
+    """The Python to run the project with: the one asked for, the active virtual environment, or the project's own."""
+    if given:
+        found = shutil.which(os.path.expanduser(given))
+        return os.path.abspath(found) if found else fail(f"--python: no such program: {given}")
+    if sys.prefix != sys.base_prefix:  # already in one
+        return sys.executable
+    active = os.environ.get("VIRTUAL_ENV")
+    for folder in ([active] if active else []) + [os.path.join(str(root), n) for n in (".venv", "venv", "env")]:
+        python = os.path.join(folder, "bin", "python")
+        if os.path.isfile(os.path.join(folder, "pyvenv.cfg")) and os.access(python, os.X_OK):
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                if not subprocess.run([python, "-c", "import sys; sys.exit(sys.version_info < (3, 8))"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode:
+                    print(f"Using {python} (--python PATH picks another)", file=sys.stderr, flush=True)
+                    return os.path.abspath(python)
+    return sys.executable
+
+
+def python_hint(text, python):
+    """What to do when a package is missing. Empty when that is not the problem."""
+    m = re.search(r"ModuleNotFoundError: No module named '([^']+)'", text)
+    return f"\n{m.group(1)!r} can't be imported by {python}. If it is a package, use the project's virtual environment: --python PATH, such as --python .venv/bin/python" if m else ""
+
+
 def snapshot(safe, spec, tmp):
     root = Path(tmp) / "copy"
     files = safe.survey()
@@ -2528,6 +2671,10 @@ def investigate(g, run_, a, tmp):
         code, names = join_tests([r["test"]])
         if confirm_test(run_, code, names[0], fail, tmp):
             g["test"] = r["test"]
+        else:
+            g["why"] = "one was written, but it did not fail in the same way when run alone. The rule may depend on state set up in the spec"
+    else:
+        g["why"] = r.get("why") or "the process ended while writing it"
 
 
 def check(p, run_, a, seed, budget, groups):
@@ -2640,6 +2787,8 @@ def report(k, g):
             say("as JSON: ", g["wire"])
         for line in f.get("detail", "").splitlines():
             say("", line)
+    if f["type"] == "ModuleNotFoundError":
+        print("   check this:" + python_hint(f"{f['type']}: {f['msg']}", "this Python").replace("\n", " "))
     print(f"   broke: {', '.join(f'{n} ({c} cases)' for n, c in g['props'].items())}")
     if "best" not in g:
         print("   not shrunk: too many kinds of failure. Fix the ones above first")
@@ -2649,7 +2798,7 @@ def report(k, g):
         if f.get("in_spec"):
             print("   check this: the error came from a line in the spec, so the spec may be at fault")
         if not g.get("test"):
-            print("   no test could be written. Write it by hand from the input above")
+            print(f"   no test could be written: {g['why']}. Write it by hand from the input above")
         t = token(g["prop"], g["best"])
         if len(t) < 300 or not g.get("test"):
             print(f"   replay: {t}")
@@ -2778,7 +2927,7 @@ def main():
     ap.add_argument("--docs", nargs="+", metavar="FILE", help="print signatures and docstrings of Python files, without the code (always exit 2)")
     ap.add_argument("--can-fail", action="store_true", help="damage the answers of your code on purpose and see which properties notice. Exit 1 if one never does")
     ap.add_argument("--replay", metavar="TOKEN", help="run one saved failure again")
-    ap.add_argument("--python", default=sys.executable, help="Python that can import the project, such as .venv/bin/python")
+    ap.add_argument("--python", metavar="PATH", help="Python that can import the project, such as .venv/bin/python. Default: the active virtual environment, else .venv, else this Python")
     ap.add_argument("--here", action="store_true", help="run in this folder, not a copy. The code may then change your files")
     Safety.options(ap)
     a = ap.parse_args()
@@ -2791,7 +2940,7 @@ def main():
         raise Fatal(f"no such spec: {spec}")
     if a.cases < 1 or a.timeout <= 0 or a.max_seconds <= 0:
         raise Fatal("--cases, --timeout and --max-seconds must be above zero")
-    python = a.python if os.sep not in a.python else os.path.abspath(a.python)
+    python = own_python(a.python, Path.cwd(), fatal)
     safe = Safety(".", a, fail=fatal)
     with safe.temp("breakit-") as tmp:
         return examine(safe, a, spec, python, str(tmp))
@@ -2873,14 +3022,17 @@ def examine(safe, a, spec, python, tmp):
             run_.err.close()
 
 
-if __name__ == "__main__":
+def cli():
     try:
-        sys.exit(main())
+        return main()
     except Fatal as e:
         print(f"could not check: {e}", file=sys.stderr)
-        sys.exit(2)
     except KeyboardInterrupt:
-        sys.exit(2)
+        pass
     except Exception as e:  # a crash here must not look like a broken rule
         print(f"could not check: internal error, {type(e).__name__}: {e}", file=sys.stderr)
-        sys.exit(2)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

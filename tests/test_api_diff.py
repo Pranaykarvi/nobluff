@@ -5,6 +5,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import unittest.mock
 from pathlib import Path
 
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"  # the scripts under test must leave nothing in the pack
@@ -511,6 +512,124 @@ class Packages(Base):
         self.assertEqual(len(got["breaking"]), 1, got["breaking"])
         self.has(got["breaking"], "index.d.ts k", "[approximate]")
         self.has(got["check"], "no longer has name")
+
+
+class Published(Base):
+    """Only what users can import from the published packages counts towards the version."""
+    PROJECT = '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n[project]\nname = "shop"\nversion = "1.4.0"\n'
+
+    def scopes(self, old, new, *args):
+        code, _, data = self.diff(old, new, *args)
+        return code, {f["name"]: f["scope"] for f in data["findings"]}, data
+
+    def test_developer_script_and_second_package_are_internal(self):
+        old = {"pyproject.toml": self.PROJECT, "src/shop/__init__.py": "def buy(): pass\n",
+               "utils/make.py": "import argparse\ndef gen(a, b): pass\np = argparse.ArgumentParser()\np.add_argument('--fast')\n",
+               "fastshop/pyproject.toml": '[project]\nname = "fastshop"\nversion = "0.1"\nrequires-python = ">=3.8"\n', "fastshop/fastshop/__init__.py": "def go(a): pass\n"}
+        new = {"utils/make.py": "def gen(a): pass\n", "fastshop/fastshop/__init__.py": "def go(z): pass\n",
+               "fastshop/pyproject.toml": '[project]\nname = "fastshop"\nversion = "0.2"\nrequires-python = ">=3.10"\n'}
+        code, got, data = self.scopes(old, new)
+        self.assertEqual((code, set(got.values())), (0, {"internal"}), got)
+        self.assertEqual(len(got), 5, got)
+        self.assertIn("1.4.0 to 1.4.1", data["suggested"])
+        code, out = self.run_tool("--old", "HEAD")
+        self.assertIn("INTERNAL, NOT COUNTED", out)
+        self.assertIn("name its folder: fastshop", out)
+        self.assertEqual(self.run_tool("--old", "HEAD", "--strict")[0], 0)
+        self.assertEqual(self.run_tool("--old", "HEAD", "fastshop")[0], 1)  # named, so it counts
+
+    def test_real_break_still_counts_next_to_internal_ones(self):
+        code, got, data = self.scopes({"pyproject.toml": self.PROJECT, "src/shop/__init__.py": "def buy(a): pass\n", "utils/x.py": "def f(): pass\n"},
+                                      {"src/shop/__init__.py": "def buy(): pass\n", "utils/x.py": "y = 1\n"})
+        self.assertEqual((code, got["shop.buy()"], got["utils.x.f"]), (1, "public", "internal"))
+        self.assertIn("major version bump, 1.4.0 to 2.0.0", data["suggested"])
+
+    def test_layouts(self):
+        """Each way of naming the packages: shop is installed, extra is not."""
+        py = lambda more: {"pyproject.toml": self.PROJECT + more}
+        back = lambda name, more="": {"pyproject.toml": self.PROJECT.replace("setuptools.build_meta", name) + more}
+        cases = {
+            "find": py('[tool.setuptools.packages.find]\ninclude = [\n  "shop*", # ours\n]\n'),
+            "inline find": py('[tool.setuptools]\npackages.find = {where = ["."], exclude = ["extra*"]}\n'),
+            "list": py('[tool.setuptools]\npackages = ["shop"]\n'),
+            "setup.cfg": {"setup.cfg": "[metadata]\nname = shop\n[options]\npackages = find:\n[options.packages.find]\nexclude =\n    extra\n    extra.*\n"},
+            "setup.py": {"setup.py": "from setuptools import setup, find_packages\nsetup(name='shop', packages=find_packages(exclude=['extra']))\n"},
+            "poetry": {"pyproject.toml": '[tool.poetry]\nname = "shop"\n[build-system]\nbuild-backend = "poetry.core.masonry.api"\n'},
+            "hatch": back("hatchling.build", '[tool.hatch.build.targets.wheel]\npackages = ["shop"]\n'),
+            "flit": back("flit_core.buildapi"),
+        }
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        import apidiff
+        for toml in {apidiff.tomllib, None}:  # None: the small reader for Python before 3.11
+            with unittest.mock.patch.object(apidiff, "tomllib", toml):
+                for name, files in cases.items():
+                    files = {**{k: v.encode() for k, v in files.items()}, "shop/__init__.py": b"", "extra/__init__.py": b""}
+                    got = apidiff.Installed(files, False)
+                    self.assertEqual((got.counts("shop/__init__.py"), got.counts("extra/__init__.py")), (True, False), (name, toml))
+
+    def test_unsure_means_counted(self):
+        """Packaging that can't be read, an application that is never installed, and a repo of equal packages."""
+        for name, files in {
+            "computed": {"setup.py": "from setuptools import setup\nsetup(name='shop', packages=pick())\n"},
+            "app": {"pyproject.toml": '[project]\nname = "shop"\nversion = "1.0"\n', "shop/__init__.py": ""},
+            "only tools": {"pyproject.toml": "[tool.black]\nline-length = 90\n"},
+            "siblings": {"a/pyproject.toml": self.PROJECT, "a/shop/__init__.py": "", "b/pyproject.toml": self.PROJECT.replace("shop", "other")},
+        }.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as t:
+                self.d = Path(t).resolve()
+                code, got, _ = self.scopes({**files, "work/__init__.py": "def f(a): pass\n"}, {"work/__init__.py": "def f(): pass\n"})
+                self.assertEqual((code, got), (1, {"work.f()": "public"}))
+
+    def test_undocumented_only_softens_the_verdict(self):
+        base = {"pyproject.toml": self.PROJECT, "src/shop/__init__.py": "from .core import buy\n__all__ = ('buy',)\n",
+                "src/shop/core.py": "def buy(a): pass\n", "src/shop/words.py": "FORMAT_WORDS = 1\nOTHER = 2\n", "CHANGELOG.md": "Added FORMAT_WORDS\n"}
+        gone = {"src/shop/words.py": "OTHER = 2\n", "pyproject.toml": self.PROJECT.replace("1.4.0", "1.4.1")}
+        code, got, data = self.scopes(base, gone)
+        self.assertEqual((code, got), (1, {"shop.words.FORMAT_WORDS": "undocumented"}))
+        self.assertIn("ONLY IN UNDOCUMENTED NAMES", data["verdict"])
+        self.assertNotIn("too small", data["suggested"])
+        self.assertIn("patch version bump, 1.4.0 to 1.4.1 if undocumented", data["suggested"])
+        self.assertIn("major version bump, 1.4.0 to 2.0.0", data["suggested"])
+        self.write({"src/shop/core.py": "def buy(): pass\n"})  # exported through the top-level package
+        code, out = self.run_tool("--old", "HEAD")
+        self.assertEqual(code, 1)
+        self.assertNotIn("ONLY IN", out)
+        self.assertIn("too small", out)
+
+    def test_documented_or_no_declared_interface_is_not_softened(self):
+        words = {"src/shop/words.py": "FORMAT_WORDS = 1\nOTHER = 2\n", "pyproject.toml": self.PROJECT}
+        for extra in ({"src/shop/__init__.py": "def buy(): pass\n", "docs/use.md": "Set `shop.words.FORMAT_WORDS`.\n"}, {"src/shop/__init__.py": ""}):
+            with self.subTest(extra), tempfile.TemporaryDirectory() as t:
+                self.d = Path(t).resolve()
+                code, got, data = self.scopes({**words, **extra}, {"src/shop/words.py": "OTHER = 2\n"})
+                self.assertEqual((code, got, data["verdict"]), (1, {"shop.words.FORMAT_WORDS": "public"}, "BREAKING CHANGES FOUND"))
+
+
+class LongValues(Base):
+    def change(self, old, new):
+        return " ".join(self.py(f"X = {old!r}\n", f"X = {new!r}\n")[1]["check"])
+
+    def test_the_part_that_differs_is_shown(self):
+        words = " ".join(f"WORD{i}" for i in range(40))
+        self.assertIn("gained 'NEW'", self.change(words, words + " NEW"))
+
+    def test_prose_and_spacing(self):
+        text = "Please check the following, then try again: " * 4
+        got = self.change(text + "old end!", text + "new end!")
+        self.assertIn("old end!", got)
+        self.assertIn("new end!", got)
+        self.assertLess(len(got), 250)
+
+    def test_spacing_only(self):
+        words = " ".join(f"WORD{i}" for i in range(40))
+        self.assertIn("only spaces", self.change(words, words.replace(" ", "\n")))
+
+    def test_long_default_and_type(self):
+        a = "Dict[str, Tuple[" + ", ".join(["int"] * 20) + ", %s]]"
+        _, got, _ = self.py(f"def f(x: {a % 'str'} = 1, y={list(range(50))}): pass\n", f"def f(x: {a % 'bytes'} = 1, y={list(range(49)) + [77]}): pass\n")
+        self.has(got["check"], "'x'", "str]] to ", "bytes]]")
+        self.has(got["check"], "'y'", "49]", "77]")
 
 
 class Running(Base):

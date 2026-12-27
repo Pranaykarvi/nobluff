@@ -5,7 +5,7 @@ description: Finds out whether a test suite would really catch bugs by breaking 
 
 # Test the Tests
 
-Coverage says a line ran, not that anyone checked the result. The script makes one small break at a time and runs the suite. A break nobody notices is a **survivor**: a hole with an address.
+The script makes one small break at a time and runs the suite. A break nobody notices is a **survivor**: a hole with an address.
 
 `MUTATE` means `python3 <this skill's folder>/scripts/mutate.py`, run from the project root. It breaks temporary copies, never the user's files.
 
@@ -13,20 +13,21 @@ Coverage says a line ran, not that anyone checked the result. The script makes o
    `MUTATE run src/cart.ts src/price.ts --test "npx vitest run test/cart.test.ts"`.
    - `--since main` breaks only changed lines.
    - Above 100 breaks (`--max`) it samples, so call the score an estimate.
-   - If the suite takes over 10 seconds, narrow the command and warn the user how long it takes.
+   - It prints the expected time first. Over 5 minutes, tell the user and follow its tips.
    - Tests that share a port or database need `--jobs 1`. Otherwise collisions look like catches.
-   - `.env` files and variables that look like credentials are left out. If the tests then fail, pass a test value: `--env NAME=test`. Details and size limits: `references/options.md`.
-2. **Read survivors as questions.** What input would behave differently? Group survivors that one good test would catch.
-3. **Decide what is right before asserting it.** Take expected values from the spec, docs or an independent calculation. Never copy what the code returns into an assertion: that locks bugs in. If the code disagrees with the spec, report a bug and record it as an expected-failure test. If the spec doesn't say, leave the survivor and ask the user.
-4. **Write the tests** in the project's style. Prefer one test of real behaviour over several aimed at single breaks.
-5. **Run again** with `--survivors` added. Repeat until what's left is harmless. If the code changed, run without it.
-6. **Harmless breaks** change nothing anyone can observe. Mark them `MUTATE ignore ID "reason"` and list the reasons to the user: this is the easy place to cheat. "Hard to test" is not harmless.
+   - `.env` files and variables that look like credentials are left out. If tests then fail, use `--env NAME=test`. See `references/options.md`.
+2. **Retry survivors on more tests before calling any a gap.** Tests elsewhere may notice them: in one trial the score rose from 72% to 84%. Search for other tests that use the code or its callers, then run the same files with `--survivors --test "<wider tests>"`. Report the second score.
+3. **Read what's left as questions.** What input would behave differently? Group those that one test would catch.
+4. **Decide what is right before asserting it.** Take expected values from the spec, docs or an independent calculation. Never copy what the code returns: that locks bugs in. If the code disagrees with the spec, report a bug and add an expected-failure test. If the spec doesn't say, ask the user.
+5. **Write the tests** in the project's style. Prefer one test of real behaviour over several for single breaks.
+6. **Run again** with `--survivors` added. Repeat until what's left is harmless. If the code changed, run without it.
+7. **Harmless breaks** change nothing anyone can observe. Mark them `MUTATE ignore ID "reason"` and list the reasons to the user: this is the easy place to cheat. "Hard to test" is not harmless.
 
 Exit codes: 0 every counted break was caught, 1 some survived, 2 could not check. Never report 2 as a pass.
 
 ## Ways to fool yourself
 
-- **Invalid breaks** didn't compile, so they say nothing about the tests and are left out of the score. If there are many, say so.
+- **Invalid breaks** didn't compile, so they don't count. If there are many, say so.
 - **Catches by accident.** A flaky suite "catches" breaks at random. Run it a few times first.
 - **Testing the wrong copy.** If nearly everything survives, check that the tests load the changed file. For built output (`dist/`), include the build.
 - **Chasing 100%.** Don't assert log text or private details to kill a survivor.

@@ -591,7 +591,7 @@ class Safe(Base):
         self.lib("new", "1.3.0", CORE.replace("def never_used(x)", "def never_used(y)").replace("return x\n", "return x\n", 1))
         given = {"AA_API_KEY": "hush-1", "AA_URL": "postgres://u:hush-2@db/x", "AA_KEEP_TOKEN": "a", "AA_PLAIN": "b"}
         with unittest.mock.patch.dict(os.environ, given):
-            code, out = self.check("--test", "python3 probe.py && " + TEST, "--keep-env", "AA_KEEP_TOKEN", "--env", "AA_SET_KEY=c")
+            code, out = self.check("--test", "python3 probe.py && " + TEST, "--show-env", "--keep-env", "AA_KEEP_TOKEN", "--env", "AA_SET_KEY=c")
         self.assertIn("Tests: pass on both versions", out)
         self.assertEqual((list(far.iterdir()), [x.name for x in (p / "real").iterdir()]), ([], ["in.txt"]))
         self.assertIn("Left out 1 link that points outside the project: data", out)

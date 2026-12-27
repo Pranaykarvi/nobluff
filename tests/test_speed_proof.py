@@ -5,6 +5,7 @@ import importlib.util
 import io
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -124,15 +125,17 @@ class FalseAlarms(Repo):
         self.write(".nobluff/work.py", WORK + "import os\nprint(os.getcwd())\n")
         self.speed(code=0, cwd=self.d / "pkg", work="../.nobluff/work.py")
 
-    def test_user_files_index_and_node_modules_untouched(self):
+    def test_setup_and_workload_know_the_version_and_user_files_stay_untouched(self):
         self.versions(SLOW, FAST)
+        self.write(".nobluff/work.py", WORK + "import os\nref = os.environ['NOBLUFF_REF']\nassert open('ref.txt').read().strip() == ref, ref\n"
+                   "assert (ref == 'working') == os.getcwd().endswith('new')\nassert os.environ['NOBLUFF_REPO'] != os.getcwd()\n")
         self.write(".gitignore", "node_modules\n")
         self.write("node_modules/a.txt", "x")
         self.write("staged.txt", "x")
         self.git("add", "staged.txt")
         look = lambda: (self.git("status", "--porcelain"), sorted(str(p) for p in self.d.rglob("*") if ".git" not in p.parts))
         before = look()
-        self.speed("--setup", "rm node_modules/a.txt", code=0)
+        self.speed("--setup", 'rm node_modules/a.txt; echo "$NOBLUFF_REF" > ref.txt', code=0)
         self.assertEqual(before, look())
 
 
@@ -183,6 +186,7 @@ class Maths(unittest.TestCase):
         lo, mid, hi = speed.interval(old, [x * 0.7 for x in new], 0.05)
         self.assertEqual(speed.judge(lo, mid, hi, 0.02, 0.05), "FASTER")
 
+    @mock.patch.object(speed, "RESAMPLES", 1500)
     def test_rarely_calls_noise_a_win(self):
         wrong = 0
         for seed in range(60):
@@ -310,6 +314,60 @@ class MadeUpTimings(Repo):
         self.assertNotIn("mostly start-up", out)
 
 
+    def test_estimate_covers_every_size_and_warm_up(self):
+        out, clock = io.StringIO(), [0.0]
+        sizes, spent = (1, 10), lambda n: 0.1 * n
+
+        def run(bench, v, size, warm=False):
+            clock[0] += spent(size)
+            return str(size), {"wall": spent(size), "cpu": spent(size), "mem": 1}
+        self.versions("x = 1\n", "x = 2\n")
+        here = os.getcwd()
+        try:
+            os.chdir(self.d)
+            with mock.patch.object(speed.Bench, "run", run), mock.patch.object(speed, "RESAMPLES", 200), mock.patch.object(sys, "argv", ["speed.py", ".nobluff/work.py", "--old", "HEAD", "--sizes", "1", "10"]), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(out):
+                speed.main()
+        finally:
+            os.chdir(here)
+        said = int(re.search(r"whole run takes roughly (\d+)s", out.getvalue())[1])
+        self.assertAlmostEqual(clock[0], 66 * sum(map(spent, sizes)), 3)
+        self.assertLess(abs(said - clock[0]), 0.15 * clock[0] + 3, out.getvalue())
+
+    def noisy(self, *a):
+        runs = []
+
+        def times(who, n, rng):
+            runs.append(who)
+            return rng.uniform(1, 4), 0.1
+        return self.fake(times, *a, code=2), runs
+
+    def test_noise_is_noticed_early_with_a_way_forward(self):
+        out, runs = self.noisy("--max-noise", 10)
+        self.assertLess(len(runs), 20)
+        self.assertIn("TOO NOISY, stopped after 10 of 60 timed runs", out)
+        self.assertIn("more work per run", out)
+        self.assertIn("fewer other programs", out)
+        self.assertRegex(out, r"more runs: --runs \d+ .* in about [\d.]+(s|m \d\ds|h)")
+
+    def test_one_slow_run_does_not_stop_it(self):
+        seen = []
+
+        def times(who, n, rng):
+            seen.append(who)
+            t = (3 if len(seen) == 6 else 1 if who == "old" else 0.5) * rng.uniform(0.99, 1.01)
+            return t, t
+        self.assertIn("\nFASTER\n", self.fake(times, code=0))
+
+    def test_noise_at_one_size_leaves_the_others(self):
+        def times(who, n, rng):
+            t = rng.uniform(1, 4) if n == 10 else 1 if who == "old" else 0.5
+            return t, t
+        out = self.fake(times, "--sizes", 10, 100, "--max-noise", 10, "--startup-size", 1, code=2)
+        self.assertIn("size 100: FASTER", out)
+        self.assertIn("NOT SETTLED", out)
+
+
 class Safe(Repo):
     def test_copies_cannot_reach_out_and_secrets_stay_behind(self):
         """A linked folder, a tracked .env and shell credentials, with code that tries to use all three."""
@@ -329,7 +387,7 @@ class Safe(Repo):
         self.write(".nobluff/work.py", "import app\napp.work(1)\nprint(app.touch())\n")
         given = {"AA_API_KEY": "hush-1", "AA_URL": "postgres://u:hush-2@db/x", "AA_KEEP_TOKEN": "a", "AA_PLAIN": "b"}
         with mock.patch.dict(os.environ, given):
-            out = self.speed("--keep-env", "AA_KEEP_TOKEN", "--env", "AA_SET_KEY=c", code=0)
+            out = self.speed("--show-env", "--keep-env", "AA_KEEP_TOKEN", "--env", "AA_SET_KEY=c", code=0)
         self.assertEqual((list(far.iterdir()), [p.name for p in (self.d / "real").iterdir()]), ([], ["in.txt"]))
         self.assertIn("Left out 1 link that points outside the project: data", out)
         self.assertIn("Left out files that may hold secrets: .env (", out)

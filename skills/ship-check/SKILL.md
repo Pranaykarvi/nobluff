@@ -9,18 +9,18 @@ Match the checks to what the change could break; running everything teaches peop
 
 ## 1. Look first
 
-Read the diff against the base branch and the reason for it (request, ticket, PR text). Run its own tests and linter. If they fail, stop and report that.
+Read the diff against the base branch and the reason for it (request, ticket, PR text). Run its own tests and linter. If they fail, check whether the base fails the same way or a build is missing; otherwise stop and report that.
 
 ## 2. Pick
 
-Go through the whole table. Take every row that matches, then drop a check if its worst finding wouldn't stop the merge, or another chosen check covers the same risk. For a small change, the check that matches the claim, plus `guard` if tests changed, is often enough.
+Take every row that matches, then drop a check if its worst finding wouldn't stop the merge, or another covers the same risk. For a small change, the check that matches the claim, plus `guard` if tests changed, is often enough.
 
 | The change | Run |
 |---|---|
 | Docs, comments or copy only | docs-check |
 | Any code | prove-bugs, sized to the change |
 | New feature with a written request | done-check |
-| Bug fix | fix-proof |
+| Bug fix | fix-proof; behaviour-diff too if many callers rely on the function |
 | Refactor, cleanup, port, or "X must not change" in the request | behaviour-diff |
 | New version of someone else's package | upgrade-check |
 | Edits existing tests | done-check's `guard` command alone |
@@ -37,7 +37,7 @@ Go through the whole table. Take every row that matches, then drop a check if it
 | Prompts, models or retrieval | prompt-proof |
 | Risky code with thin tests | test-the-tests, changed lines only |
 
-Usually 2 to 5 checks. Say which and why in one line. Ask above 10 agents. If one isn't installed, do it by hand and say so.
+Usually 2 to 5 checks. Say which and why. Ask above 10 agents. If one isn't installed, do it by hand and say so.
 
 ## 3. Run
 
@@ -49,9 +49,9 @@ If a script says a variable was left out, pass a test value and rerun before bel
 
 Read every edited test yourself; a clean guard proves little.
 
-One bug needs one proof. Write check scripts to exit 10 for "bug present", so they work in done-check and prove-bugs alike, and report each bug once.
+Report each bug once. Let check scripts exit 10 for "bug present", so done-check and prove-bugs both accept them.
 
-Check the user's folder as it stands, uncommitted changes included. A clone would leave those out and check the wrong code. Use a temp clone only for comparing tags or for someone else's repository; it may lack the base branch, so use `origin/main`.
+Check the user's folder as it stands, uncommitted changes included. A clone would miss those. Use a temp clone only for comparing tags or for someone else's repository; it may lack the base branch, so use `origin/main`.
 
 ## 4. Answer
 

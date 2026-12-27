@@ -1699,7 +1699,7 @@ def load(path):
     except Bad:
         raise
     except BaseException as e:
-        raise Bad(f"the scenario file failed: {type(e).__name__}: {e}\n{traceback.format_exc()[-1200:]}")
+        raise Bad(f"the scenario file failed: {type(e).__name__}: {e}{python_hint(f'{type(e).__name__}: {e}', sys.executable)}\n{traceback.format_exc()[-1200:]}")
     if not SCENARIOS:
         raise Bad("the scenario file defines no scenario")
 
@@ -1785,6 +1785,9 @@ class Safety:
     ENV_FILE = re.compile(r"(?!.*[.-](?:example|sample|template)$|(?:example|sample|template)\.env$)(?:\.env(?:rc)?(?:[.-].+)?|service[-_]?accounts?\b.*\.json|.+\.env|\.dev\.vars(?:\..+)?"
                           r"|[._]netrc|\.pypirc|\.pgpass|\.git-credentials|id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?)$", re.I)
     CI = re.compile(r"\.(?:md|rst|txt|lock)$|(?:^|[.-])(?:lock|ci|travis|pipelines?|shrinkwrap)\.(?:json|ya?ml)$|^(?:go\.sum|Jenkinsfile|docs?|\.github|\.gitlab|\.circleci|\.buildkite)$", re.I)
+    TESTS = re.compile(r"_*(tests?|testing|test[-_]?data|specs?|fixtures?)_*$", re.I)
+    TEST_FILE = re.compile(r"^(test_.*|conftest)\.py$|[._-](test|spec)s?\.\w+$", re.I)
+    ASIDE = {"script", "scripts", "ci", "example", "examples", "benchmark", "benchmarks"}
     WORDS = set("KEY KEYS APIKEY TOKEN SECRET SECRETS PASSWORD PASSWORDS PASSWD PASS PWD PASSPHRASE PAT CRED CREDS CREDENTIAL CREDENTIALS "
                 "DSN AUTH ASKPASS PRIVATE SALT JWT BEARER SK WEBHOOK KUBECONFIG TOKENS PASSCODE".split())
     GLUED = re.compile(r"(?<!COM)(?<!BY)(?<!TRES)PASS$|CONN(ECTION)?_?STR(ING)?$|SECRETKEYBASE$|(PASSCODE|PASSWORD|PASSWD|PWD|SECRET|TOKEN)$|(API|SECRET|SSH|ACCESS|PRIVATE|SIGNING|ENCRYPTION|CRYPT|AUTH|MASTER|SERVICE|HOST|GPG|DEPLOY|LICENSE|CLIENT|APP)KEY$")
@@ -1816,8 +1819,10 @@ class Safety:
                 self.fail(f"--env needs NAME=VALUE: {x}")
             self.given.update([x.split("=", 1)])
         self.with_env, self.big, self.said = opt("with_env_file", False), opt("big", False), set()
+        self.show_env, self.tracked = opt("show_env", False), None
+        self.keep_files = [self.inside(x, "--keep-file", link_ok=True) for x in opt("keep_file", [])]
         self.keep_home, self.git_user, self.deps, self.sites = opt("keep_home", False), None, None, {}
-        self.dropped = {}  # name: "login" or "file"
+        self.kept, self.dropped = set(), {}  # name: "login" or "file"
         self.names = {self.root, os.path.abspath(root)}  # every way the project's path is written
         typed = os.environ.get("PWD", "")
         if os.path.isabs(typed) and self.under(os.path.realpath(typed), self.root):
@@ -1852,7 +1857,9 @@ class Safety:
                 parser.add_argument(*a, **k)
         add("--env", action="append", default=[], metavar="NAME=VALUE", help="set a variable for the code being run")
         add("--keep-env", action="append", default=[], metavar="NAME", help="pass on a variable that looks like a login or a live service")
+        add("--show-env", action="store_true", help="list every variable that is not passed on")
         if copies:
+            add("--keep-file", action="append", default=[], metavar="PATH", help="copy this file even though it may hold a secret")
             add("--with-env-file", action="store_true", help="also copy .env files, .netrc and other files with logins")
             add("--leave-out", action="append", default=[], metavar="PATH", help="a file or folder to leave out of the copies")
             add("--keep-home", action="store_true", help="let the code use your real home folder instead of an empty temporary one")
@@ -1865,7 +1872,7 @@ class Safety:
         if fresh:
             shown = [x.encode("utf-8", "backslashreplace").decode().replace("\n", "\\n") for x in fresh[:20]]
             if len(fresh) == 1:
-                start = start.replace("links that point", "link that points").replace("submodules that are", "submodule that is")
+                start = start.replace("links that point", "link that points").replace("submodules that are", "submodule that is").replace("test keys that git tracks", "test key that git tracks")
             print(start.replace("#", str(len(fresh))) + ", ".join(shown)
                   + (f" and {len(fresh) - 20} more" if len(fresh) > 20 else "") + end, file=sys.stderr, flush=True)
 
@@ -1939,19 +1946,35 @@ class Safety:
         """Installed packages, which are linked and not copied."""
         return os.path.basename(path) == "node_modules" and os.path.isdir(path) or os.path.isfile(os.path.join(path, "pyvenv.cfg"))
 
-    def left_out(self, rel, secret, read=None):
-        """read returns the text of the file, for the few that hold a login only sometimes."""
+    def left_out(self, rel, secret, read=None, tracked=False):
+        """read returns the text of the file, for the few that hold a login only sometimes. tracked: known to be in git."""
         parts, low = rel.split(os.sep), rel.lower()
-        text = read() if read and not self.with_env and re.search(r"(^|/)\.(npmrc|yarnrc(\.yml)?)$|\.(key|pem)$", low) else ""
-        if not self.with_env and (re.search(r"(^|/)\.(aws/credentials|kube/config|docker/config\.json)$", low)
-                                  or re.search(r"(?i)_auth|authtoken|_password" if low.endswith(("rc", ".yml")) else r"-----BEGIN [A-Z ]*PRIVATE KEY", text)):
-            secret.add(rel)
+        if self.SKIP & set(parts) or any(self.under(rel, x) for x in self.leave):
             return True
-        for i, n in enumerate(parts):
-            if self.ENV_FILE.match(n) and not self.with_env:
-                secret.add(os.sep.join(parts[:i + 1]))
-                return True
-        return bool(self.SKIP & set(parts)) or any(self.under(rel, x) for x in self.leave)
+        if self.with_env or any(self.under(rel, x) or self.under(x, rel) for x in self.keep_files):
+            return False
+        text = read() if read and re.search(r"(^|/)\.(npmrc|yarnrc(\.yml)?)$|\.(key|pem)$", low) else ""
+        found = next((os.sep.join(parts[:i + 1]) for i, n in enumerate(parts) if self.ENV_FILE.match(n)), None)
+        if re.search(r"(^|/)\.(aws/credentials|kube/config|docker/config\.json)$", low) or re.search(
+                r"(?i)_auth|authtoken|_password" if low.endswith(("rc", ".yml")) else r"-----BEGIN [A-Z ]*PRIVATE KEY", text):
+            found = rel
+        if found == rel and re.search(r"\.(key|pem)$|(^|/)id_\w+$", low) and any(self.TESTS.match(n) for n in parts[:-1]) and (tracked or self._is_tracked(rel)):
+            self.kept.add(rel)
+            return False
+        if found:
+            secret.add(found)
+        return bool(found)
+
+    def _is_tracked(self, rel):
+        if self.tracked is None:
+            with contextlib.suppress(OSError):
+                r = subprocess.run(["git", "ls-files", "-z"], cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self.tracked = set(os.fsdecode(r.stdout).split("\0"))
+        return rel in (self.tracked or ())
+
+    def _say_secrets(self, secret):
+        self.say("Left out files that may hold secrets: ", secret, " (--with-env-file copies them, --keep-file PATH copies one)")
+        self.say("Copied # test keys that git tracks: ", self.kept)
 
     @staticmethod
     def _start_of(path):
@@ -1985,7 +2008,7 @@ class Safety:
                     dirs.remove(n)
                 if kind:
                     out.append((kind, rel, size))
-        self.say("Left out files that may hold secrets: ", secret, " (--with-env-file copies them)")
+        self._say_secrets(secret)
         self.deps = [x for x in out if x[0] == "deps"]
         return out
 
@@ -2005,7 +2028,7 @@ class Safety:
             info, name = line.split("\t", 1)
             _, kind, sha, size = info.split()
             rel = os.path.join(base, name)
-            if self.left_out(rel, found, lambda: self._git("cat-file", "blob", sha, cwd=home)):
+            if self.left_out(rel, found, lambda: self._git("cat-file", "blob", sha, cwd=home), tracked=True):
                 continue
             if kind != "commit":
                 out.append(("file", rel, int(size) if size.isdigit() else 0))
@@ -2016,7 +2039,7 @@ class Safety:
             else:
                 out += [("module " + sha, rel, 0), *self.git_files(sha, rel, found)]
         if secret is None:
-            self.say("Left out files that may hold secrets: ", found, " (--with-env-file copies them)")
+            self._say_secrets(found)
         return out
 
     def check_size(self, plans):
@@ -2298,12 +2321,7 @@ class Safety:
         fresh = {k: v for k, v in fresh.items() if k not in self.dropped}
         self.dropped.update(fresh)
         if fresh:
-            used = self._used(fresh)
-            for n in sorted(used)[:5]:
-                self.say("", [n], " is used by this project and was left out. " + self.hint.replace("{name}", n))
-            rest = {k for k in fresh if k not in sorted(used)[:5]}
-            self.say("Not passed to the code being run: ", [k for k in rest if fresh[k] == "login"], " (--keep-env NAME passes one on)")
-            self.say("Not passed on, because they name real files outside the project: ", [k for k in rest if fresh[k] == "file"], " (--env NAME=VALUE sets a test file)")
+            self._say_dropped(fresh)
         inside = os.path.realpath(copy) != self.root
         path = [*(self._imports(copy) if inside else []), cwd, os.path.join(cwd, "src")]
         env.update(self._home(os.path.realpath(copy), env) if inside else {})
@@ -2313,12 +2331,27 @@ class Safety:
         env.update((k, self.rewrite(v, copy)) for k, v in self.given.items())
         return {**env, "PYTHONPATH": os.pathsep.join(path), "PYTHONDONTWRITEBYTECODE": "1", "PWD": cwd, **({"NOBLUFF_COPY": os.path.realpath(copy)} if inside else {}), **more}
 
+    def _say_dropped(self, fresh):
+        """One line, naming only what the project's own code reads. missing() finds the ones that matter to a failure."""
+        used, count = sorted(self._used(fresh)), f"{len(fresh)} variable{'s' * (len(fresh) > 1)}"
+        if self.show_env:
+            self.say("Not passed to the code being run: ", [k for k in fresh if fresh[k] == "login"], " (--keep-env NAME passes one on)")
+            self.say("Not passed on, because they name real files outside the project: ", [k for k in fresh if fresh[k] == "file"], " (--env NAME=VALUE sets a test file)")
+        more = "" if self.show_env else f" ({count} left out in all; --show-env lists them)"
+        if used:
+            names = ", ".join(used[:5]) + (f" and {len(used) - 5} more" if len(used) > 5 else "")
+            self.say("", [names], (" is used by this project and was left out. " if len(used) == 1 else " are used by this project and were left out. ") + self.hint.replace("{name}", used[0]) + more)
+        elif not self.show_env:
+            print(f"Left out {count} that may be logins or name real data (--show-env lists them)", file=sys.stderr, flush=True)
+
     def _used(self, names):
-        """The names that appear in the project's own files. A quick text search that gives up after two seconds."""
+        """The names that the project's own code mentions; in tests, only where they are read. A quick text search that gives up after two seconds."""
         found, end = set(), time.monotonic() + 2
+        read = re.compile(rb"(?:environ\w*|getenv|process\.env|\bENV|LookupEnv)[^\w\n]{0,4}(?:get|fetch|pop)?[^\w\n]{0,4}(\w+)")
         search = re.compile(rb"(?<![A-Za-z0-9_])(?:" + b"|".join(re.escape(os.fsencode(n)) for n in names) + rb")(?![A-Za-z0-9_])")
         for folder, dirs, files in os.walk(self.root):
-            dirs[:] = [d for d in dirs if d not in self.SKIP and not self.CI.search(d) and not self.is_deps(os.path.join(folder, d))]
+            tests = any(self.TESTS.match(x) for x in os.path.relpath(folder, self.root).split(os.sep))
+            dirs[:] = [d for d in dirs if d not in self.SKIP and d.lower() not in self.ASIDE and not self.CI.search(d) and not self.is_deps(os.path.join(folder, d))]
             for n in files:
                 p = os.path.join(folder, n)
                 if self.CI.search(n):
@@ -2328,7 +2361,11 @@ class Safety:
                 with contextlib.suppress(OSError):
                     if os.path.isfile(p) and os.path.getsize(p) < 10 ** 6 and not self.ENV_FILE.match(n):
                         with open(p, "rb") as f:
-                            found.update(os.fsdecode(m) for m in search.findall(f.read()))
+                            text = f.read()
+                            seen = {os.fsdecode(m) for m in search.findall(text)}
+                            if seen and (tests or self.TEST_FILE.search(n)):
+                                seen &= {os.fsdecode(m) for m in read.findall(text)}
+                            found |= seen
         return found
 
     def missing(self, *texts):
@@ -2558,6 +2595,40 @@ def stop_groups(note):
             os.killpg(int(pid), signal.SIGKILL)
 
 
+def own_python(given, root, fail):
+    """The Python to run the project with: the one asked for, the active virtual environment, or the project's own."""
+    if given:
+        found = shutil.which(os.path.expanduser(given))
+        return os.path.abspath(found) if found else fail(f"--python: no such program: {given}")
+    if sys.prefix != sys.base_prefix:  # already in one
+        return sys.executable
+    active = os.environ.get("VIRTUAL_ENV")
+    for folder in ([active] if active else []) + [os.path.join(str(root), n) for n in (".venv", "venv", "env")]:
+        python = os.path.join(folder, "bin", "python")
+        if os.path.isfile(os.path.join(folder, "pyvenv.cfg")) and os.access(python, os.X_OK):
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                if not subprocess.run([python, "-c", "import sys; sys.exit(sys.version_info < (3, 8))"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20).returncode:
+                    print(f"Using {python} (--python PATH picks another)", file=sys.stderr, flush=True)
+                    return os.path.abspath(python)
+    return sys.executable
+
+
+def python_hint(text, python):
+    """What to do when a package is missing. Empty when that is not the problem."""
+    m = re.search(r"ModuleNotFoundError: No module named '([^']+)'", text)
+    return f"\n{m.group(1)!r} can't be imported by {python}. If it is a package, use the project's virtual environment: --python PATH, such as --python .venv/bin/python" if m else ""
+
+
+def switch_python(given, root, fail):
+    """This script runs the project's code in its own process, so start again in the project's Python."""
+    if os.environ.pop("NOBLUFF_PYTHON", None) is None:
+        python = own_python(given, root, fail)
+        if python != os.path.abspath(sys.executable):
+            os.environ["NOBLUFF_PYTHON"] = "1"
+            sys.stdout.flush()
+            os.execv(python, [python, os.path.abspath(__file__), *sys.argv[1:]])
+
+
 def bad(message):
     raise Bad(message)
 
@@ -2575,6 +2646,7 @@ def outer(opts, argv):
         print(f"COULD NOT CHECK: no such file: {path}")
         return 2
     try:
+        switch_python(opts.python, Path.cwd(), bad)
         safe = Safety(".", opts, fail=bad)
         with safe.temp("rushtest-") as tmp:
             return watched(safe, opts, argv, path.resolve(), tmp)
@@ -2623,6 +2695,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=50, help="rounds per HTTP or command scenario (default 50)")
     ap.add_argument("--seed", type=int, default=1, help="seed for the random schedules (default 1)")
     ap.add_argument("--only", metavar="NAME", help="run one scenario")
+    ap.add_argument("--python", metavar="PATH", help="Python that can import the project. Default: the active virtual environment, else .venv, else this Python")
     ap.add_argument("--replay", metavar="SCHEDULE", help="run one printed schedule again; needs --only")
     ap.add_argument("--seconds", type=float, default=60, help="stop trying after this long per scenario (default 60)")
     ap.add_argument("--hang", type=float, default=10, help="seconds without progress that count as stuck (default 10)")

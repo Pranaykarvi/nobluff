@@ -6,12 +6,14 @@ pyproject.toml, setup.cfg and .d.ts exports (approximate). Standard library only
 
 Levels: BREAKING (a call that worked can now fail), CHECK THIS (depends on how callers
 use it, or can't be settled by reading), ADDED (safe for existing callers).
+Python code that the project's packaging doesn't install is listed as INTERNAL and not counted.
 Exit codes: 0 no breaking change found, 1 breaking change found, 2 could not check."""
 import argparse
 import ast
 import builtins
 import configparser
 import difflib
+import fnmatch
 import json
 import os
 import re
@@ -94,10 +96,10 @@ def readable(path):
     return n.endswith((".py", ".pyi", ".json", ".d.ts")) or n in ("pyproject.toml", "setup.cfg", "setup.py")
 
 
-def read_side(ref, roots, root):
-    """{path: bytes} of every file we know how to read."""
+def read_side(ref, roots, root, keep=None):
+    """{path: bytes} of every file we know how to read, or of those that keep() picks."""
     out = {}
-    keep = lambda p: readable(p) and (wanted(p, roots) or (p.rsplit("/", 1)[-1] == "setup.py" and wanted(p[:-8] + "x.py", roots)))
+    keep = keep or (lambda p: readable(p) and (wanted(p, roots) or (p.rsplit("/", 1)[-1] == "setup.py" and wanted(p[:-8] + "x.py", roots))))
     if ref is None:
         for p in names_of(git("ls-files", "-co", "--exclude-standard", "-z").stdout):
             f = root / p
@@ -126,7 +128,7 @@ def read_side(ref, roots, root):
 class Report:
     def __init__(self):
         self.items, self.index, self.notes, self.unread = [], {}, [], []
-        self.counts = {}
+        self.counts, self.part = {}, None
 
     def add(self, level, name, msg, old=None, new=None):
         key = (level, msg, old, new)
@@ -135,7 +137,7 @@ class Report:
             if name != f["name"] and name not in f["also"]:
                 f["also"].append(name)
             return
-        f = {"level": level, "name": name, "message": msg, "old": old, "new": new, "also": []}
+        f = {"level": level, "name": name, "message": msg, "old": old, "new": new, "also": [], "part": self.part}
         self.index[key] = f
         self.items.append(f)
 
@@ -178,6 +180,11 @@ class Mod:
         return s if len(s) <= limit else s[:limit - 3] + "..."
 
 
+def change(om, o, nm, n):
+    """'old source to new source', showing the part that differs."""
+    return clip(om.text(o, 10 ** 6), nm.text(n, 10 ** 6))
+
+
 def dump(node):
     return re.sub(r", kind=(None|'u')", "", ast.dump(node)) if node is not None else None
 
@@ -197,6 +204,36 @@ def dotted(e):
 
 def last(s):
     return s.rsplit(".", 1)[-1]
+
+
+def clip(a, b, limit=60):
+    """'a to b', cut around the first place where they differ, so that the difference shows."""
+    if max(len(a), len(b)) <= limit:
+        return f"{a} to {b}" + (" (written the same, defined differently)" if a == b else "")
+    at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    start = max(0, at - 20) if at > limit - 20 else 0
+    cut = lambda s: "..." * bool(start) + (s[start:] if len(s) - start <= limit else s[start:start + limit - 3] + "...")
+    return f"{cut(a)} to {cut(b)}" + (" (written the same, defined differently)" if a == b else "")
+
+
+def brief(v):
+    return ", ".join(map(repr, v[:5])) + (f" and {len(v) - 5} more" if len(v) > 5 else "")
+
+
+def lost_gained(x, y):
+    lost, more = [v for v in dict.fromkeys(x) if v not in y], [v for v in dict.fromkeys(y) if v not in x]
+    return "; ".join(t for t in ("lost " + brief(lost) if lost else "", "gained " + brief(more) if more else "") if t)
+
+
+def text_change(x, y):
+    """What differs between two long strings."""
+    a, b = x.split(), y.split()
+    if a == b:
+        return "only spaces or line breaks changed"
+    if len(a) + len(b) > 6 and all(re.match(r"[\w$.:-]+,?$", w) for w in a + b):  # a list of words, not prose
+        a, b = ([w.rstrip(",") for w in v] for v in (a, b))
+        return lost_gained(a, b) or "order or duplicates changed"
+    return "value changed from " + clip(repr(" ".join(a)), repr(" ".join(b)))
 
 
 def literal(node):
@@ -763,13 +800,24 @@ def was_deprecated(node):
     return any(last(dotted(d)) == "deprecated" for d in getattr(node, "decorator_list", [])) or "DeprecationWarning" in (dump(node) or "")
 
 
+def module_of(py, name):
+    """The module that a name such as pkg.mod.Class.method() belongs to."""
+    name = name.replace("()", "")
+    while name:
+        if name in py.mods:
+            return py.mods[name]
+        name = name.rpartition(".")[0]
+    return None
+
+
 class PyDiff:
-    def __init__(self, old, new, report):
+    def __init__(self, old, new, report, old_in, new_in):
         self.o, self.n, self.r = old, new, report
+        self.old_in, self.new_in = old_in, new_in  # what each version installs
         self.pairs, self.lost, self.renamed, self.gone, self.told = {}, [], {}, set(), set()
 
     def run(self):
-        gone_mods, kept, count = [], {}, 0
+        gone_mods, kept, count, unshipped = [], {}, 0, []
         new_names = {m.name for m in self.n.public_modules()}
         for m in self.o.public_modules():
             w, names = self.n.mods.get(m.name), self.o.exported(m)
@@ -777,6 +825,8 @@ class PyDiff:
                 continue
             if w is not None and w.use != "api":
                 w = None
+            if w is not None and self.old_in.counts(m.path) and not self.new_in.counts(w.path):
+                unshipped.append(m)
             dropped = []
             for n, strong in names.items():
                 b = self.o.resolve(m, n)
@@ -797,6 +847,10 @@ class PyDiff:
                            "it, though a direct import still works", f"{m.path}:1", f"{w.path}:{w.binds['__all__'].line if '__all__' in w.binds else 1}")
             if w is None:
                 gone_mods.append(m)
+        if unshipped:
+            names = [m.name for m in unshipped]
+            self.r.add("check", names[0], f"{', '.join(names[:6])}{f' and {len(names) - 6} more' if len(names) > 6 else ''} still in the repository, but the packaging no longer seems to install it",
+                       f"{unshipped[0].path}:1", f"{self.n.mods[names[0]].path}:1")
         self.r.counts["public Python names"] = count
         for b, w, _ in self.pairs.values():
             if b.kind == w.kind == "class":
@@ -809,13 +863,56 @@ class PyDiff:
         self.removals(gone_mods, kept)
         order = lambda t: (len(self.o.info(t[0]).lineage()) if t[0].kind == "class" else 0)
         for b, w, names in sorted(self.pairs.values(), key=order):
-            self.compare(b, w, min(names, key=lambda s: (s.count("."), len(s), s)))
+            self.compare(b, w, min(names, key=lambda s: (not self.installed(s), s.count("."), len(s), s)))
         self.additions(new_names)
+
+    def installed(self, name, new=False):
+        py, inside = (self.n, self.new_in) if new else (self.o, self.old_in)
+        m = module_of(py, name)
+        return m is None or inside.counts(m.path)
+
+    def documented(self, docs):
+        """A test for names: is it in __all__, in the top-level package or in the docs? docs() returns their text."""
+        front, ids, undeclared, text = set(), set(), {}, []
+        mods = self.o.public_modules()
+        for m in mods:
+            top = m.name.split(".")[0]
+            door = self.o.mods.get(top)
+            if "." not in m.name:
+                undeclared[top] = not (m.is_pkg and self.o.exported(m))
+            elif door is None:
+                undeclared[top] = True
+        for m in mods:
+            if m.all is not None:
+                undeclared[m.name.split(".")[0]] = False
+        every = [(f"{m.name}.{n}", m, b) for m in mods for n in self.o.exported(m) for b in [self.o.resolve(m, n)] if b is not None]
+        for full, m, b in every:
+            if "." not in m.name or m.all is not None:
+                ids.add(id(b.node) if b.node is not None else full)
+        front = {full for full, m, b in every if id(b.node) in ids or full in ids} | {m.name for m in mods if m.all or "." not in m.name}
+
+        def check(name):
+            m = module_of(self.o, name)
+            if m is None or undeclared.get(m.name.split(".")[0], True):  # a package that declares nothing public can't have private names
+                return True
+            parts = name.replace("()", "")
+            heads = [parts[:i] for i in range(len(m.name), len(parts) + 1) if i == len(parts) or parts[i] == "."]
+            if any(h in front for h in heads):
+                return True
+            text.extend([] if text else [docs()])
+            word = parts[len(m.name) + 1:].split(".")[0]
+            w = re.escape(word)
+            looks = [r"(?<![\w.])" + re.escape(h) + r"(?!\w)" for h in heads]
+            if word:
+                own = "_" in word.strip("_") or re.search(r"[a-z][A-Z]", word)  # not an everyday word
+                looks.append(rf"(?<!\w){w}(?!\w)" if own else rf"`{w}\b|\bimport\b[^\n]*\b{w}\b|\b{w}\(")
+            return any(re.search(x, text[0]) for x in looks)
+        return check
 
     def removals(self, gone_mods, kept):
         whole, moved = {m.name: [] for m in gone_mods}, {}
         for b, full, n, strong, m, w in self.lost:
-            left = [p for p in kept.get(id(b), []) if p.count(".") <= full.count(".")]
+            left = [p for p in kept.get(id(b), []) if p.count(".") <= full.count(".") and (self.installed(p, True) or not self.installed(full))]
             if m.name in whole:
                 whole[m.name].append((n, left, b))
                 continue
@@ -848,7 +945,7 @@ class PyDiff:
 
     def hint(self, b, n, w):
         for m in self.n.public_modules():
-            if n in self.n.exported(m) and (r := self.n.resolve(m, n)) and r.kind == b.kind:
+            if self.new_in.counts(m.path) and n in self.n.exported(m) and (r := self.n.resolve(m, n)) and r.kind == b.kind:
                 return f"; {n} is now at {m.name}.{n}, so re-exporting it from the old place would keep callers working"
         if w is None or b.kind not in ("func", "class"):
             return ""
@@ -900,9 +997,10 @@ class PyDiff:
             return
         (a, x), (b, y) = literal(o.value), literal(w.value)
         if a and b and (x != y or type(x) is not type(y)) and not last(name).startswith("__") and last(name).lower() != "version":
-            said = f"value changed from {o.mod.text(o.value)} to {w.mod.text(w.value)}"
+            said = f"value changed from {change(o.mod, o.value, w.mod, w.value)}"
+            if isinstance(x, str) and isinstance(y, str) and max(len(x), len(y)) > 58:
+                said = text_change(x, y)
             if type(x) is type(y) and isinstance(x, (list, tuple, set, dict)) and len(x) + len(y) > 6:
-                brief = lambda v: ", ".join(map(repr, v[:5])) + (f" and {len(v) - 5} more" if len(v) > 5 else "")
                 lost, more = [v for v in x if v not in y], [v for v in y if v not in x]
                 said = "; ".join(t for t in ("lost " + brief(lost) if lost else "", "gained " + brief(more) if more else "") if t) or (
                     "different value for " + brief([v for v in x if x[v] != y[v]]) if isinstance(x, dict) and x != y else "order or duplicates changed")
@@ -910,7 +1008,7 @@ class PyDiff:
         elif all(isinstance(v, (ast.Subscript, ast.BinOp)) for v in (o.value, w.value)) and not a and not b:
             if types(o.value) != types(w.value) and all(re.match(r"[\w.]+(\[|$)", t) for t in types(o.value) | types(w.value)):
                 if not allows(o.value, o.mod, self.o, w.value, w.mod, self.n):
-                    self.r.add("check", name, f"type alias changed from {o.mod.text(o.value)} to {w.mod.text(w.value)}", o.loc, w.loc)
+                    self.r.add("check", name, f"type alias changed from {change(o.mod, o.value, w.mod, w.value)}", o.loc, w.loc)
 
     def func(self, o, w, name, method):
         a, b = o.node, w.node
@@ -935,10 +1033,10 @@ class PyDiff:
                 add("breaking", f"was a {o.how}method, now needs an instance; calls on the class fail")
             elif o.how == "instance":
                 add("check", f"now a {w.how}method; calls on an instance work, passing the instance by hand does not")
-        extra = lambda x: [x.mod.text(d, 80) for d in x.node.decorator_list if last(dotted(d)) not in HARMLESS and not last(dotted(d)).startswith("_")]
+        extra = lambda x: [x.mod.text(d, 10 ** 6) for d in x.node.decorator_list if last(dotted(d)) not in HARMLESS and not last(dotted(d)).startswith("_")]
         x, y = extra(o), extra(w)
         if x != y:
-            add("check", f"decorators changed from {', '.join(x) or 'none'} to {', '.join(y) or 'none'}")
+            add("check", f"decorators changed from {clip(', '.join(x) or 'none', ', '.join(y) or 'none', 160)}")
         drop = lambda q: method and q.how != "static"
         if len(o.overloads) and w.overloads:
             sigs = lambda q: {dump(f.args) + str(dump(f.returns)) for f in q.overloads}
@@ -955,7 +1053,7 @@ class PyDiff:
                 if within(p, q) and not {"Any", "object"} & q and not any("Literal[" in t for t in more):
                     add("check", f"may now also return {', '.join(more)}")
                 else:
-                    add("check", f"return type changed from {o.mod.text(a.returns)} to {w.mod.text(b.returns)}")
+                    add("check", f"return type changed from {change(o.mod, a.returns, w.mod, b.returns)}")
 
     def sig(self, old, new, name, what, oloc, nloc):
         """Which calls that fitted the old signature no longer fit the new one? Returns names reported as gone."""
@@ -1047,13 +1145,13 @@ class PyDiff:
     def typed(self, p, q, name, what):
         loc = (f"{p.mod.path}:{p.line}", f"{q.mod.path}:{q.line}")
         if p.default is not None and q.default is not None and dump(p.default) != dump(q.default) and not p.required and not q.required:
-            self.r.add("check", name, f"default of '{p.name}' changed from {p.mod.text(p.default)} to {q.mod.text(q.default)}; callers who leave it out get the new one", *loc)
+            self.r.add("check", name, f"default of '{p.name}' changed from {change(p.mod, p.default, q.mod, q.default)}; callers who leave it out get the new one", *loc)
         if p.ann is None or q.ann is None:
             return
         if p.name.startswith("_") or allows(p.ann, p.mod, self.o, q.ann, q.mod, self.n):
             return
         verb = "narrowed" if allows(q.ann, q.mod, self.n, p.ann, p.mod, self.o) else "changed"
-        self.r.add("check", name, f"type of '{p.name}' {verb} from {p.mod.text(p.ann)} to {q.mod.text(q.ann)}", *loc)
+        self.r.add("check", name, f"type of '{p.name}' {verb} from {change(p.mod, p.ann, q.mod, q.ann)}", *loc)
 
     def cls(self, o, w, name):
         a, b = self.o.info(o), self.n.info(w)
@@ -1154,7 +1252,7 @@ class PyDiff:
         x, y = values(a), values(b)
         for k in x:
             if k in y and x[k] != y[k]:
-                self.r.add("check", f"{name}.{k}", f"enum value changed from {x[k]!r} to {y[k]!r}; stored values and lookups by value break", a.own[k].loc, b.own[k].loc)
+                self.r.add("check", f"{name}.{k}", f"enum value changed from {clip(repr(x[k]), repr(y[k]))}; stored values and lookups by value break", a.own[k].loc, b.own[k].loc)
 
     def member(self, o, w, name, enum):
         if o is w:
@@ -1174,7 +1272,7 @@ class PyDiff:
                 add("breaking", "can no longer be assigned; its setter was removed")
             ra, rb = getattr(o.node, "returns", None), getattr(w.node, "returns", None)
             if ra is not None and rb is not None and not allows(rb, w.mod, self.n, ra, o.mod, self.o):
-                add("check", f"type changed from {o.mod.text(ra)} to {w.mod.text(rb)}")
+                add("check", f"type changed from {change(o.mod, ra, w.mod, rb)}")
         elif w.kind == "prop":
             if not w.setter:
                 add("check", "was a plain attribute, now a read-only property; code that sets it fails")
@@ -1186,7 +1284,7 @@ class PyDiff:
         elif k == ("const", "const") and not enum:
             self.const(o, w, name)
             if o.ann is not None and w.ann is not None and types(o.ann) != types(w.ann) and types(o.ann, o.mod, self.o) != types(w.ann, w.mod, self.n):
-                add("check", f"type changed from {o.mod.text(o.ann)} to {w.mod.text(w.ann)}")
+                add("check", f"type changed from {change(o.mod, o.ann, w.mod, w.ann)}")
 
 
 # ---------------------------------------------------------------- command lines
@@ -1450,7 +1548,7 @@ def same_values(a, b, add, c):
             add("added", c, f"{b.label} also accepts {', '.join(map(str, more))}", a.loc, b.loc)
     elif b.has_choices and not a.has_choices:
         add("check", c, f"{b.label} is now limited to a fixed set of values", a.loc, b.loc)
-    text = lambda x, n: x.mod.text(n) if n is not None else "none"
+    text = lambda x, n: x.mod.text(n, 10 ** 6) if n is not None else "none"
     for k, word in (("default", "default"), ("type", "type"), ("nargs", "number of values")):
         x, y = getattr(a, k), getattr(b, k)
         if k == "type":
@@ -1458,7 +1556,7 @@ def same_values(a, b, add, c):
         if k == "default":                                     # default=None and leaving it out are the same
             x, y = (None if isinstance(n, ast.Constant) and n.value is None else n for n in (x, y))
         if dump(x) != dump(y) and not (k == "type" and (a.has_choices or b.has_choices)):
-            add("check", c, f"{word} of {b.label} changed from {text(a, x)} to {text(b, y)}", a.loc, b.loc)
+            add("check", c, f"{word} of {b.label} changed from {clip(text(a, x), text(b, y))}", a.loc, b.loc)
 
 
 # ---------------------------------------------------------------- JSON, OpenAPI, JSON Schema
@@ -1770,30 +1868,58 @@ def json_diff(old, new, r, uses):
 
 # ---------------------------------------------------------------- packaging
 
+def toml_value(s, i=0):
+    """(value, end). Strings, lists and inline tables; anything else stays text."""
+    space = re.compile(r"(?:\s|#[^\n]*(?:\n|$)|,)*")
+    m = re.compile(r'''"""(.*?)"""|\'\'\'(.*?)\'\'\'|"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'(?:)''', re.S).match(s, i)
+    if m:
+        return next(g for g in m.groups() if g is not None), m.end()
+    if s[i:i + 1] in ("[", "{"):
+        end, out = "]" if s[i] == "[" else "}", [] if s[i] == "[" else {}
+        i = space.match(s, i + 1).end()
+        while i < len(s) and s[i] != end:
+            k = None
+            if end == "}":
+                k = re.compile(r"""("[^"]+"|'[^']+'|[\w.-]+)\s*=\s*""").match(s, i)
+                if not k:
+                    return out, len(s)
+                i = k.end()
+            v, j = toml_value(s, i)
+            if j <= i:
+                return out, len(s)
+            out.append(v) if k is None else out.update({k.group(1).strip("\"'"): v})
+            i = space.match(s, j).end()
+        return out, i + 1
+    m = re.compile(r"[^,\]}\n#]*").match(s, i)
+    v = m.group().strip()
+    return {"true": True, "false": False}.get(v, v), m.end()
+
+
 def mini_toml(text):
-    """Enough TOML for tables of strings, for Python before 3.11."""
-    out, cur = {}, None
+    """Enough TOML for packaging files, for Python before 3.11."""
+    out, i = {}, 0
     cur = out
-    for line in text.splitlines():
-        m = re.match(r"\s*\[([^\[\]]+)\]\s*(#.*)?$", line)
-        if m:
-            cur = out
-            for k in re.findall(r'"[^"]*"|\'[^\']*\'|[^.\s]+', m.group(1)):
-                cur = cur.setdefault(k.strip("\"'"), {})
+    line = re.compile(r"[^\n]*(\n|$)")
+    keys = lambda t: [k.strip("\"'") for k in re.findall(r'"[^"]*"|\'[^\']*\'|[^.\s]+', t)]
+    while i < len(text):
+        m = re.compile(r"[ \t]*(\[\[)?\[?([^\[\]\n=]+)\][^\n]*(\n|$)").match(text, i)
+        if m and text[i:m.end()].lstrip().startswith("["):
+            cur = {} if m.group(1) else out
+            for k in keys(m.group(2)):
+                nxt = cur.setdefault(k, {})
+                cur = nxt if isinstance(nxt, dict) else {}
+            i = m.end()
             continue
-        if re.match(r"\s*\[\[", line):
-            cur = {}
-            continue
-        m = re.match(r"""\s*("[^"]+"|'[^']+'|[\w.-]+)\s*=\s*(.*)$""", line)
+        m = re.compile(r"""[ \t]*((?:"[^"\n]+"|'[^'\n]+'|[\w-]+)(?:\s*\.\s*(?:"[^"\n]+"|'[^'\n]+'|[\w-]+))*)[ \t]*=[ \t]*""").match(text, i)
         if m:
-            k, v = m.group(1).strip("\"'"), m.group(2).strip()
-            s = re.match(r"""("([^"]*)"|'([^']*)')""", v)
-            if s:
-                cur[k] = s.group(2) if s.group(2) is not None else s.group(3)
-            elif v.startswith("{"):
-                cur[k] = {a.strip("\"' "): b for a, b in re.findall(r"""([\w."'-]+)\s*=\s*["']([^"']*)["']""", v)}
-            else:
-                cur[k] = v
+            v, i = toml_value(text, m.end())
+            *up, k = keys(m.group(1))
+            at = cur
+            for u in up:
+                nxt = at.setdefault(u, {})
+                at = nxt if isinstance(nxt, dict) else {}
+            at[k] = v
+        i = line.match(text, i).end()
     return out
 
 
@@ -1874,6 +2000,211 @@ def py_package(files, folder, r, label):
             for line in (ep.get("console_scripts") or []) if isinstance(ep, dict) else []:
                 out["scripts"].setdefault(line.split("=")[0].strip(), f"{p}:{kwarg(call, 'entry_points').lineno}")
     return out if found else None
+
+
+# Folders that setuptools itself skips when it looks for a package at the top of a project
+NOT_FOUND = set("ci bin debian doc docs documentation manpages news newsfragments changelog test tests unit_test unit_tests example examples scripts tools "
+                "util utils python build benchmark benchmarks exercise exercises htmlcov".split())
+NOT_FOUND_FILE = set("setup conftest test tests example examples build toxfile noxfile pavement dodo tasks fabfile conanfile manage benchmark benchmarks exercise exercises".split())
+
+
+class Project:
+    """One packaging file: which Python files does an install contain? known is False when that can't be read."""
+    def __init__(self, files, folder):
+        self.folder, self.pre = folder, folder + "/" if folder else ""
+        self.dirs, self.trees, self.one, self.known = set(), set(), set(), False
+        self.here = [p[len(self.pre):] for p in files if p.startswith(self.pre) and p.endswith((".py", ".pyi"))]
+        text = lambda n: files.get(self.pre + n, b"").decode("utf-8", "replace")
+        try:
+            d = tomllib.loads(text("pyproject.toml")) if tomllib else mini_toml(text("pyproject.toml"))
+        except ValueError:
+            d = {}
+        cfg = configparser.RawConfigParser(strict=False)
+        try:
+            cfg.read_string(text("setup.cfg"))
+        except configparser.Error:
+            cfg = configparser.RawConfigParser(strict=False)
+        try:
+            call = next((x for x in ast.walk(ast.parse(files.get(self.pre + "setup.py", b""))) if isinstance(x, ast.Call) and last(dotted(x.func)) == "setup"), None)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            call = None
+        proj, poet = dig(d, "project") or {}, dig(d, "tool", "poetry") or {}
+        self.real = bool(proj or poet or cfg.has_section("metadata") or cfg.has_section("options") or call)
+        says = proj.get("classifiers") or poet.get("classifiers") or []
+        self.name = str(proj.get("name") or poet.get("name") or cfg.get("metadata", "name", fallback="") or literal(kwarg(call, "name"))[1] or folder or "the project")
+        self.private = any(str(c).startswith("Private ::") for c in says) or dig(d, "tool", "uv", "package") is False or poet.get("package-mode") is False
+        if self.real:
+            self.known = bool(self.read(d, proj, poet, cfg, call)) and any(self.has(p) for p in self.here)
+
+    def tree(self, *places):
+        """Take whole folders or single modules that exist, given as paths without .py."""
+        for p in places:
+            p = os.path.normpath(p).replace(os.sep, "/")
+            if p == "." or any(x.startswith(p + "/") for x in self.here):
+                self.trees.add("" if p == "." else p + "/")
+            elif {p, p + ".py", p + ".pyi"} & set(self.here):
+                self.one |= {p, p + ".py", p + ".pyi"}
+        return bool(self.trees or self.one)
+
+    def find(self, where=".", include=("*",), exclude=(), spaces=True):
+        """What setuptools.find_packages() finds, or find_namespace_packages() with spaces."""
+        where = "" if where in (".", "") else where.strip("/") + "/"
+        folders = {str(q) for p in self.here if p.startswith(where) for q in list(PurePosixPath(p[len(where):]).parents)[:-1]}
+        for f in folders:
+            up = [f, *map(str, list(PurePosixPath(f).parents)[:-1])]
+            name = f.replace("/", ".")
+            if (spaces or all(where + u + "/__init__.py" in self.here for u in up)) and any(fnmatch.fnmatchcase(name, x) for x in include) and not any(fnmatch.fnmatchcase(name, x) for x in exclude):
+                self.dirs.add(where + f)
+        return True
+
+    def listed(self, packages, modules, where):
+        """packages and py_modules written out by name, with package_dir."""
+        def place(name):
+            for i in range(name.count(".") + 1, 0, -1):
+                head = ".".join(name.split(".")[:i])
+                if head in where:
+                    return "/".join([where[head].strip("/"), *name.split(".")[i:]])
+            return os.path.normpath(os.path.join(where.get("", ""), name.replace(".", "/")))
+        self.dirs |= {place(x) for x in packages}
+        for m in modules:
+            self.one |= {place(m) + ".py", place(m) + ".pyi"}
+        return True
+
+    def read(self, d, proj, poet, cfg, call):
+        words = lambda v: [x for x in re.split(r"[\s,]+", v or "") if x]
+        strs = lambda v: [x for x in v if isinstance(x, str)] if isinstance(v, (list, tuple)) else [v] if isinstance(v, str) else []
+        tool, back = dig(d, "tool") or {}, str(dig(d, "build-system", "build-backend") or "")
+        name = re.sub(r"[-.]+", "_", self.name)
+        names = [x for n in dict.fromkeys((name, name.lower())) for x in ("src/" + n, n)]
+        if "poetry" in back or poet and not back:
+            got = [x for x in poet.get("packages") or [] if isinstance(x, dict) and x.get("include")]
+            return self.tree(*[os.path.join(x.get("from") or "", x["include"].split("*")[0].rstrip("/") or ".") for x in got] or names)
+        if "hatch" in back:
+            for t in (dig(tool, "hatch", "build", "targets", "wheel") or {}, dig(tool, "hatch", "build") or {}):
+                got = strs(t.get("packages")) or strs(t.get("only-include")) or strs(t.get("include"))
+                if got:
+                    return self.tree(*[x.split("*")[0].strip("/") or "." for x in got])
+            return self.tree(*names)
+        if "flit" in back:
+            n = (dig(tool, "flit", "module", "name") or dig(tool, "flit", "metadata", "module") or name).replace(".", "/")
+            return self.tree("src/" + n, n)
+        if back.startswith("uv"):
+            t = dig(tool, "uv", "build-backend") or {}
+            return self.tree(*[os.path.join(t.get("module-root", "src"), n.replace(".", "/")) for n in strs(t.get("module-name")) or [name, name.lower()]])
+        if "maturin" in back:
+            top = dig(tool, "maturin", "python-source") or "."
+            return self.tree(*[os.path.join(top, n) for n in (name, name.lower())])
+        if back and "setuptools" not in back:
+            return self.tree(*names)
+
+        st = tool.get("setuptools") or {}
+        where = {k: v for k, v in (st.get("package-dir") or {}).items() if isinstance(v, str)}
+        packages, modules = st.get("packages"), strs(st.get("py-modules"))
+        self.one |= set(strs(st.get("script-files")))
+        stated = "packages" in st or "py-modules" in st
+        if isinstance(packages, dict):
+            f = packages.get("find")
+            f = f if isinstance(f, dict) else {}
+            for w in strs(f.get("where")) or ["."]:
+                self.find(w, strs(f.get("include")) or ["*"], strs(f.get("exclude")), f.get("namespaces", True))
+            packages = []
+        elif packages is None and cfg.has_section("options"):
+            o = lambda k, sec="options": cfg.get(sec, k, fallback="")
+            where = where or {k.strip(): v.strip() for k, _, v in (x.partition("=") for x in re.split(r"[\n,]", o("package_dir"))) if v.strip()}
+            raw = o("packages").strip()
+            modules = modules or words(o("py_modules"))
+            stated = stated or bool(raw or modules)
+            if raw in ("find:", "find_namespace:"):
+                sec = "options.packages.find"
+                self.find(o("where", sec) or ".", words(o("include", sec)) or ["*"], words(o("exclude", sec)), raw != "find:")
+            else:
+                packages = words(raw)
+        if call is not None and not stated:
+            if any(k.arg is None for k in call.keywords):
+                return False
+            ok, v = literal(kwarg(call, "package_dir")) if kwarg(call, "package_dir") is not None else (True, {})
+            if not ok or not isinstance(v, dict):
+                return False
+            where = where or v
+            p, m, s = kwarg(call, "packages"), kwarg(call, "py_modules"), kwarg(call, "scripts")
+            self.one |= set(strs(literal(s)[1])) if s is not None else set()
+            stated = p is not None or m is not None
+            if m is not None:
+                if not literal(m)[0]:
+                    return False
+                modules = strs(literal(m)[1])
+            if isinstance(p, ast.Call) and last(dotted(p)) in ("find_packages", "find_namespace_packages"):
+                given = dict(zip(("where", "exclude", "include"), p.args), **{k.arg: k.value for k in p.keywords if k.arg})
+                if not all(literal(x)[0] for x in given.values()):
+                    return False
+                given = {k: literal(x)[1] for k, x in given.items()}
+                self.find(given.get("where", "."), strs(given.get("include")) or ["*"], strs(given.get("exclude")), "namespace" in last(dotted(p)))
+            elif p is not None:
+                if not literal(p)[0]:
+                    return False
+                packages = strs(literal(p)[1])
+        if stated:
+            return self.listed(strs(packages), modules, where)
+        if where and set(where) != {""}:
+            return False
+        if where or any(p.startswith("src/") for p in self.here):
+            return self.tree(where.get("", "src"))
+        if not (back or st or call or dig(d, "build-system")):
+            return False  # it may be an application that is never installed
+        tops = {p.split("/")[0] for p in self.here if "/" in p} - NOT_FOUND
+        tops = {t for t in tops if t.isidentifier() and t[0] != "_"}
+        if not tops:
+            tops = {p.rsplit(".", 1)[0] for p in self.here if "/" not in p and p[0] != "_"} - NOT_FOUND_FILE
+        return len(tops) == 1 and self.tree(*tops)  # with several, setuptools refuses to guess
+
+    def has(self, path):
+        return path in self.one or path.rpartition("/")[0] in self.dirs and "/" in path or any(path.startswith(t) for t in self.trees)
+
+
+class Installed:
+    """Which files reach users: those in the packages that the project publishes. The package at the top of
+    the repository decides; others inside it have their own version. Unsure means counted."""
+    def __init__(self, files, named):
+        names = ("pyproject.toml", "setup.cfg", "setup.py")
+        folders = {p.rpartition("/")[0] for p in files if p.rsplit("/", 1)[-1] in names}
+        found = [] if named else [q for q in (Project(files, f) for f in sorted(folders, key=lambda f: (f.count("/") + bool(f), f))) if q.real]
+        self.all, self.main, self.memo = found, [], {}
+        for q in found:
+            if not q.private and not any(q.pre.startswith(m.pre) for m in self.main):
+                self.main.append(q)
+
+    def why(self, path):
+        """"" when users get this file, else the reason they don't."""
+        if path not in self.memo:
+            self.memo[path] = self._why(path)
+        return self.memo[path]
+
+    def counts(self, path):
+        return not self.why(path)
+
+    def _why(self, path):
+        inside = [q for q in self.all if path.startswith(q.pre)]
+        if not self.main or not inside:
+            return ""
+        owner = max(inside, key=lambda q: len(q.pre))
+        if path.rsplit("/", 1)[-1] not in ("pyproject.toml", "setup.cfg", "setup.py"):
+            for q in self.main:
+                if q in inside and (q.has(path[len(q.pre):]) if q.known else q is owner):
+                    return ""
+        elif owner in self.main:
+            return ""
+        if owner in self.main:
+            return f"not installed with {owner.name}"
+        return f"part of {owner.name}, " + ("which is not published" if owner.private else "a separate package")
+
+
+DOC_SKIP = re.compile(r"(^|/)(\.[^/]+/|(changelog|changes|history|news|release|license|contributing|agents|claude|code_of_conduct|security|authors)[^/]*$)", re.I)
+
+
+def is_doc(path):
+    if DOC_SKIP.search(path) or set(path.split("/")[:-1]) & (NEVER | {"tests", "test", "fixtures"}):
+        return False
+    return path.endswith((".md", ".rst", ".adoc")) or bool({"examples", "example", "docs", "doc"} & set(path.split("/")[:-1])) and path.endswith((".py", ".ipynb", ".txt"))
 
 
 def minimum(spec):
@@ -2126,7 +2457,13 @@ def dts_diff(old, new, r):
 
 # ---------------------------------------------------------------- report
 
-def bump(versions, has_breaking, has_check, has_added):
+def bump(versions, has_breaking, has_check, has_added, soft=False):
+    if soft:  # only undocumented names broke, so it depends on what the project promises
+        strict = bump([v[:2] + (None,) for v in versions], True, False, False)
+        mild = bump([v[:2] + (None,) for v in versions], False, False, has_added)
+        said = next((v[2] for v in versions if v[2] and v[2] != v[1]), None)
+        return (f"{mild} if undocumented names are private in this project, or {strict} if they are not"
+                + (f". The new version says {said}" if said else ""))
     kind = "major" if has_breaking else "minor" if has_added else "patch"
     top = min(versions, key=lambda v: v[0].count("/") + bool(v[0]), default=None)
     m = re.match(r"v?(\d+)\.(\d+)(?:\.(\d+))?", str(top[1])) if top and top[1] else None
@@ -2196,10 +2533,18 @@ def main():
     A, B = read_side(old, roots, root), read_side(new, roots, root)
     pa = Python(A, uses, r, "old")
     pb = Python(B, uses, r, "new", pa.names)
-    PyDiff(pa, pb, r).run()
+    named = any(x != "." for x in roots)  # what the user names counts
+    old_in, new_in = Installed(A, named), Installed(B, named)
+    diff = PyDiff(pa, pb, r, old_in, new_in)
+    r.part = "python"
+    diff.run()
+    r.part = "command"
     cli_diff(pa, pb, r)
+    r.part = "spec"
     json_diff(A, B, r, uses)
+    r.part = "packaging"
     versions = packaging_diff(A, B, r)
+    r.part = "types"
     dts_diff(A, B, r)
 
     other = {}
@@ -2218,12 +2563,27 @@ def main():
 
     for f in r.items:
         f["expected"] = f["level"] == "breaking" and any(e.search(f"{f['name']}: {f['message']}") for e in expect)
-    by = lambda lv: [f for f in r.items if f["level"] == lv and not f["expected"]]
-    bad, look, more, meant = by("breaking"), by("check"), by("added"), [f for f in r.items if f["expected"]]
-    advice = bump(versions, bool(bad or meant), bool(look), bool(more))
+    known = diff.documented(lambda: "\n".join(x.decode("utf-8", "replace") for x in read_side(old, roots, root, is_doc).values()))
+    for f in r.items:
+        part, names = f.pop("part"), [f["name"], *f["also"]]
+        py, inside, loc = (pa, old_in, f["old"]) if f["old"] else (pb, new_in, f["new"])
+        path = re.sub(r"( \(.*\)|:\d+)$", "", loc or "")
+        homes = [m.path for m in (module_of(py, n) for n in names) if m] if part == "python" else [path] if part in ("command", "packaging") else []
+        reasons = [inside.why(p) for p in homes or [""]]
+        f["scope"] = "internal" if homes and all(reasons) else "public"
+        if f["scope"] == "internal":
+            f["why"] = reasons[0]
+        elif part == "python" and f["level"] == "breaking" and not any(known(n) for n in names):
+            f["scope"] = "undocumented"
+    inner = [f for f in r.items if f["scope"] == "internal"]
+    by = lambda lv: [f for f in r.items if f["level"] == lv and not f["expected"] and f["scope"] != "internal"]
+    bad, look, more, meant = by("breaking"), by("check"), by("added"), [f for f in r.items if f["expected"] and f["scope"] != "internal"]
+    soft = bool(bad or meant) and all(f["scope"] == "undocumented" for f in bad + meant)
+    versions = [v for v in versions if old_in.counts((v[0] + "/" if v[0] else "") + "pyproject.toml")] or versions
+    advice = bump(versions, bool(bad or meant), bool(look), bool(more), soft)
     blind = bool(r.unread) or (bool(other) and not compared)
     code = 1 if bad or (a.strict and look) else 2 if blind else 0
-    verdict = ("BREAKING CHANGES FOUND" if bad else "COULD NOT FULLY CHECK" if blind else "ONLY ACCEPTED BREAKING CHANGES" if meant else "NO BREAKING CHANGE FOUND")
+    verdict = ("BREAKING CHANGES FOUND" + ", ONLY IN UNDOCUMENTED NAMES" * soft if bad else "COULD NOT FULLY CHECK" if blind else "ONLY ACCEPTED BREAKING CHANGES" if meant else "NO BREAKING CHANGE FOUND")
     if a.json:
         print(json.dumps({"verdict": verdict, "old": a.old, "new": a.new, "compared": counts, "findings": r.items, "suggested": advice, "unread": r.unread, "notes": r.notes}, indent=1))
         sys.exit(code)
@@ -2234,7 +2594,7 @@ def main():
         print(f"{title} ({len(items)})")
         for f in items[:a.show] if title == "ADDED" else items:
             also = f" (+{len(f['also'])} more: {', '.join(f['also'][:3])})" if f["also"] else ""
-            print(f"  {f['name']}: {f['message']}{also}")
+            print(f"  {f['name']}: {f['message']}{also}" + " [undocumented]" * (f["scope"] == "undocumented"))
             if title != "ADDED":
                 print(f"      old {f['old'] or '-'}   new {f['new'] or '-'}")
             else:
@@ -2242,14 +2602,28 @@ def main():
         if title == "ADDED" and len(items) > a.show:
             print(f"  ... and {len(items) - a.show} more (use --show)")
         print()
+    if inner:
+        told = [f for f in inner if f["level"] != "added"]
+        print(f"INTERNAL, NOT COUNTED ({len(inner)}): not part of what the project installs")
+        for f in told:
+            print(f"  {f['name']}: {f['message']} [{LEVELS[f['level']]}; {f['why']}]")
+            print(f"      old {f['old'] or '-'}   new {f['new'] or '-'}")
+        if len(told) < len(inner):
+            print(f"  {'and ' * bool(told)}{len(inner) - len(told)} added")
+        apart = sorted({q.folder for f in told for q in old_in.all if q not in old_in.main and f["old"] and f["old"].startswith(q.pre) and not q.private})
+        if apart:
+            print(f"  To judge a separate package by itself, name its folder: {', '.join(apart[:5])}")
+        print()
     if not r.unread and not any("not compared" in n for n in r.notes):
         print("not read: none")
     for u in r.unread:
         print(f"! not read: {u}")
     for n in r.notes:
         print(f"! {n}")
-    print(f"{verdict}: {len(bad)} breaking, {len(look)} to check, {len(more)} added" + (f", {len(meant)} accepted" if meant else "") + f", {a.old} to {a.new}")
+    print(f"{verdict}: {len(bad)} breaking, {len(look)} to check, {len(more)} added" + (f", {len(meant)} accepted" if meant else "") + (f", {len(inner)} internal" if inner else "") + f", {a.old} to {a.new}")
     print("compared " + (", ".join(f"{v} {k}" for k, v in counts.items()) or "nothing from the old version"))
+    if soft:
+        print("Every breaking item is a name found in no __all__, not in the top-level package and not in the docs here. Callers who import it directly still break.")
     if not blind or bad:
         print(f"suggested: {advice}")
     print("Signatures only. Changed results, errors and output formats are not visible here.")

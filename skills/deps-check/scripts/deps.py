@@ -424,10 +424,11 @@ core-js regenerator-runtime react-native expo eventemitter3 lru-cache p-limit ex
 decimal.js mathjs d3 lit preact solid-js htmx.org alpinejs swiper gsap i18next react-i18next express-session express-validator""".split())
 
 DEVISH = re.compile(r"(?:^|[^a-z])(?:dev\w*|tests?|testing|lint\w*|docs?|documentation|typ(?:e|es|ing)|mypy|ci|bench\w*|style|format|checks?|quality|debug|local|tools?|tooling|pre-commit|cov\w*|examples?|release)(?:[^a-z]|$)", re.I)
-TEST_PATH = re.compile(r"(?:^|/)(?:tests?|testing|__tests__|__mocks__|specs?|e2e|cypress|playwright|integration[-_]tests?|unit[-_]tests?)/|(?:^|/)(?:test_[^/]*|[^/]*_tests?|conftest|testing|test_?utils?|pytest_plugin)\.py$"
+TEST_PATH = re.compile(r"(?:^|/)(?:tests?|testing|__tests__|__mocks__|specs?|e2e|cypress|playwright|[\w.]+[-_]tests?)/|(?:^|/)(?:test_[^/]*|[^/]*_tests?|conftest|testing|test_?utils?|pytest_plugin)\.py$"
                        r"|[.\-_](?:test|spec|e2e|cy|test-d)\.[cm]?[jt]sx?$|(?:^|/)(?:setup-?tests?|jest[.\-_]setup|vitest[.\-_]setup)\.[cm]?[jt]sx?$", re.I)
-SIDE_PATH = re.compile(r"^(?:docs?|examples?|samples?|demos?|benchmarks?|bench|scripts?|notebooks|\.[^/]+)/|(?:^|/)(?:setup|noxfile|fabfile|conf|dodo)\.py$|(?:^|/)stories/"
+SIDE_PATH = re.compile(r"^(?:docs?|examples?|samples?|demos?|benchmarks?|bench|perf[\w-]*|build|scripts?|notebooks|\.[^/]+)/|(?:^|/)(?:setup|noxfile|fabfile|conf|dodo)\.py$|(?:^|/)stories/"
                        r"|\.config\.[cm]?[jt]sx?$|\.stories\.[cm]?[jt]sx?$|(?:^|/)(?:gulpfile|gruntfile|karma\.conf|webpack\.[^/]*|rollup\.[^/]*|\.[^/]+)\.[cm]?[jt]s$", re.I)
+DENO = re.compile(r"deno(?:\.[\w-]+)?\.jsonc?$")
 # Could be development helpers or part of the product.
 UNCLEAR_PATH = re.compile(r"^(?:tools?|tasks|ci|hack)/|^tasks\.py$", re.I)
 SKIP_DIR = {"node_modules", "bower_components", "vendor", "vendored", "_vendor", "third_party", ".git", "dist", ".venv", "venv", "site-packages", "__pycache__",
@@ -637,7 +638,7 @@ def wanted(path):
         return False
     if LOCKS.search(path) or re.search(r"\.min\.[cm]?js$|\.bundle\.js$", path):
         return False
-    return p.suffix in (".py", ".pyi", ".pyx") or p.suffix in JS_EXT or bool(REQ_FILE.search(path) or CONFIG_TEXT.search(path)) or p.name in ("Pipfile", "deno.json")
+    return p.suffix in (".py", ".pyi", ".pyx") or p.suffix in JS_EXT or bool(REQ_FILE.search(path) or CONFIG_TEXT.search(path)) or p.name == "Pipfile" or bool(DENO.match(p.name))
 
 
 def read_worktree(root):
@@ -750,7 +751,7 @@ class Project:
                     self.package_json(path)
                 elif re.match(r"(?:ts|js)config[\w.-]*\.json$", name):
                     self.tsconfig(path)
-                elif name in ("deno.json", "deno.jsonc"):
+                elif DENO.match(name):
                     for k in (load_jsonc(files[path]).get("imports") or {}):
                         self.aliases.append((self.dir(path), k.rstrip("/"), True))
                 elif name in (".npmrc", ".yarnrc", ".yarnrc.yml"):

@@ -563,7 +563,7 @@ class Safety(Base):
         self.assertEqual((self.dir / "store" / "in.txt").read_text(), "mine")
         self.assertIn("Left out 3 links that point outside the project: data, one.txt, via.txt", text)
         self.assertIn("may hold secrets: .env (", text)
-        self.assertRegex(text, "Not passed to the code being run: .*DB_HOST.*MY_URL.*STRIPE_KEY")
+        self.assertRegex(text, r"(?i)left out \d+ (variables )?that may be logins|not passed.*STRIPE_KEY")
         for secret in ("prod.example", "bob:pw", "hunter2"):
             self.assertNotIn(secret, text)
         self.assertEqual(seen, {"env": False, "example": True, "vars": ["PLAIN"]})
@@ -615,6 +615,24 @@ class Safety(Base):
         with mock.patch.dict(os.environ, PAY_TOKEN="x"):
             self.assertIn("PAY_TOKEN", self.run_it(code=2))
             self.run_it("--env", "PAY_TOKEN=test", code=0)
+
+    def test_project_python_is_found_or_asked_for(self):
+        spec = self.dir / ".nobluff" / "rush.py"
+        text = "import os, rush, shop%s\nassert os.environ.get('WHICH') == %r\ns = rush.scenario('x')\n@s.setup\ndef setup(w): w.db = shop.new(w.dir / 'a.db')\nfor n in 'ab': s.action(n)(lambda w: shop.buy_safe(w.db, 'x'))\n@s.rule('ok')\ndef ok(w, results): return True\n"
+        spec.write_text(text % (", not_there", ""))
+        self.assertIn("--python .venv/bin/python", self.run_it(code=2))
+        for folder in ".venv", "other":  # a stand-in: the real Python, behind the files that mark a virtual environment
+            (self.dir / folder / "bin").mkdir(parents=True)
+            (self.dir / folder / "pyvenv.cfg").write_text("")
+            (self.dir / folder / "bin" / "python").write_text(f"#!/bin/sh\nWHICH={folder} exec {sys.executable} \"$@\"\n")
+            (self.dir / folder / "bin" / "python").chmod(0o755)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("VIRTUAL_ENV", None)
+            if sys.prefix == sys.base_prefix:  # else the tests' own environment is used
+                spec.write_text(text % ("", ".venv"))
+                self.assertIn("Using ", self.run_it(code=0))
+            spec.write_text(text % ("", "other"))
+            self.run_it("--python", "other/bin/python", code=0)
 
 
 if __name__ == "__main__":

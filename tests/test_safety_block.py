@@ -118,6 +118,23 @@ class Copies(Base):
             self.assertTrue(all(n in said for n in others[:8]))
             self.assertTrue((self.copied(ref, "--with-env-file")[0] / ".env").exists())
 
+    def test_tracked_test_keys_are_kept(self):
+        key = "-----BEGIN PRIVATE KEY-----"
+        for n in ("tests/certs/a.key", "pkg/fixtures/id_rsa", "deploy/b.key", "tests/.env"):
+            self.w(n, key)
+        self.commit()
+        self.w("tests/new.key", key)
+        for ref in (None, "HEAD"):
+            copy, said = self.copied(ref)
+            here = {str(p.relative_to(copy)) for p in copy.rglob("*") if p.is_file()}
+            self.assertEqual(here, {"app.py", "tests/certs/a.key", "pkg/fixtures/id_rsa"})
+            self.assertIn("Copied 2 test keys that git tracks: pkg/fixtures/id_rsa, tests/certs/a.key", said)
+            self.assertIn("deploy/b.key", said)
+            copy, said = self.copied(ref, "--keep-file", str(self.d / "deploy/b.key"), "--keep-file", str(self.d / "tests/.env"))
+            self.assertTrue((copy / "deploy/b.key").exists() and (copy / "tests/.env").exists())
+        self.assertFalse((self.copied()[0] / "tests/new.key").exists())
+        self.refused(self.safe, "--keep-file", "/etc/hosts")
+
     def test_virtual_environments(self):
         self.w("my-env/pyvenv.cfg")
         self.w("my-env/lib/x.py")
@@ -257,7 +274,7 @@ class Environment(Base):
     def test_data_files_outside_are_dropped(self):
         for n in ("a.db", "b.json", "ca.pem"):
             (self.real / n).write_text("x")
-        env, said = self.env(A=self.real / "a.db", B=self.real / "b.json", C=f"sqlite:///{self.real}/none.db", D="../real/a.db", E=f"file://{self.real}/new.db", CERT=self.real / "ca.pem",
+        env, said = self.env("--show-env", A=self.real / "a.db", B=self.real / "b.json", C=f"sqlite:///{self.real}/none.db", D="../real/a.db", E=f"file://{self.real}/new.db", CERT=self.real / "ca.pem",
                              F="sqlite:///local.db", DATABASE_URL="sqlite://", G="sqlite:///:memory:", H="data.db", I="https://x/a.json")
         self.assertEqual({k for k in "ABCDEFGHI" if k in env}, set("FGHI"))
         self.assertTrue({"CERT", "DATABASE_URL"} <= set(env))
@@ -281,10 +298,20 @@ class Environment(Base):
         self.assertEqual([bad[int(k[3:])] for k in env if k.startswith("BAD")], [])
         self.assertEqual(len([k for k in env if k.startswith("GOOD")]), len(good))
 
+    def test_the_notice_is_one_line_and_names_only_what_the_code_reads(self):
+        for i, n in enumerate(("scripts/a.py", "docs/a.py", ".github/workflows/a.yml", "tools/ci/x.sh")):
+            self.w(n, "GH_TOKEN")
+        self.w("tests/test_x.py", "NAMES = ['GH_TOKEN']\nos.environ['TEST_KEY'] + os.environ.get('GET_KEY')\n")
+        shell = dict(GH_TOKEN="x", A_KEY="x", TEST_KEY="x", GET_KEY="x")
+        self.assertEqual(self.env(**shell)[1], "GET_KEY, TEST_KEY are used by this project and were left out. Pass a test value: --env GET_KEY=test (4 variables left out in all; --show-env lists them)\n")
+        shutil.rmtree(self.d / "tests")
+        self.assertEqual(self.env(**shell)[1], "Left out 4 variables that may be logins or name real data (--show-env lists them)\n")
+        self.assertIn("Not passed to the code being run: A_KEY, GET_KEY, GH_TOKEN, TEST_KEY", self.env("--show-env", **shell)[1])
+
     def test_used_names_come_first_and_spoil_a_result(self):
         self.w("pay.py", "import os\nkey = os.environ['PAYMENT_API_KEY']\n")
         env, said = self.env(PAYMENT_API_KEY="zzz", AAA_TOKEN="zzz")
-        self.assertRegex(said, r"\APAYMENT_API_KEY is used by this project and was left out\. Pass a test value: --env PAYMENT_API_KEY=test\n.*AAA_TOKEN")
+        self.assertRegex(said, r"\APAYMENT_API_KEY is used by this project and was left out\. Pass a test value: --env PAYMENT_API_KEY=test \(2 variables left out in all; --show-env lists them\)\n\Z")
         self.assertEqual(self.s.missing("KeyError: 'PAYMENT_API_KEY'", None), ["PAYMENT_API_KEY"])
         self.assertEqual(self.s.missing("PAYMENT_API_KEY_2 AAA_TOKENS"), [])
         env, said = self.env("--env", "PAYMENT_API_KEY=test", "--keep-env", "AAA_TOKEN", PAYMENT_API_KEY="zzz", AAA_TOKEN="yyy")
@@ -292,7 +319,7 @@ class Environment(Base):
         self.refused(self.safe, "--env", "BAD")
         with mock.patch.dict(os.environ, {"PAYMENT_API_KEY": "zzz"}):
             said = self.quiet(Safety(self.d, hint="Pass it on: --keep-env {name}").env, self.top / "copy")[1]
-        self.assertIn("left out. Pass it on: --keep-env PAYMENT_API_KEY\n", said)
+        self.assertIn("left out. Pass it on: --keep-env PAYMENT_API_KEY (", said)
 
     def test_glued_names_and_known_values(self):
         bad = "SECRETKEY SECRETKEYBASE TOKENS API_TOKENS PASSCODE USERPASSCODE AZURE_STORAGE_CONNECTION_STRING MONGOLAB_URI pghost DBPASS MYSQLPWD SSHKEY ENCRYPTIONKEY SLACK_WEBHOOK_URL KUBECONFIG apiKey GITHUBTOKEN".split()

@@ -12,5 +12,5 @@ A plain script works too: `--cmd "python check.py" --also check.py`, with exit 0
 
 # Test commands
 
-- pytest, unittest, jest, vitest and `go test` give a result for each test. If `make test` runs pytest, add `--kind pytest`.
+- pytest, unittest, jest, vitest and `go test` give a result for each test. `npm test`, `npx vp test` and similar are recognised through the scripts in `package.json`. If something else hides the runner, name it: `make test` that runs pytest needs `--kind pytest`, a script around vitest needs `--kind vitest`.
 - Any other command gives only an exit code. You lose which test failed and why, so `prove` needs `--expect` to reach exit 0, and `--suite` for the rest.

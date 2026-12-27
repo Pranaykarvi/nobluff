@@ -592,7 +592,7 @@ class ReachesOnlyTheThrowaway(Base):
                 text, _ = self.spy(code=2, env={k: v})
                 self.assertIn(k, text)
                 self.assertNotIn("hunter2", text)
-        text, seen = self.spy("--trust-config", code=0, env=live)
+        text, seen = self.spy("--trust-config", "--show-env", code=0, env=live)
         self.assertNotIn("prod.example", seen + text)
         self.assertNotIn("hunter2", seen + text)
         self.assertIn("DB_HOST, DB_PASSWORD", text)

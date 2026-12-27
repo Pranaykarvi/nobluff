@@ -37,6 +37,9 @@ class Safety:
     ENV_FILE = re.compile(r"(?!.*[.-](?:example|sample|template)$|(?:example|sample|template)\.env$)(?:\.env(?:rc)?(?:[.-].+)?|service[-_]?accounts?\b.*\.json|.+\.env|\.dev\.vars(?:\..+)?"
                           r"|[._]netrc|\.pypirc|\.pgpass|\.git-credentials|id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?)$", re.I)
     CI = re.compile(r"\.(?:md|rst|txt|lock)$|(?:^|[.-])(?:lock|ci|travis|pipelines?|shrinkwrap)\.(?:json|ya?ml)$|^(?:go\.sum|Jenkinsfile|docs?|\.github|\.gitlab|\.circleci|\.buildkite)$", re.I)
+    TESTS = re.compile(r"_*(tests?|testing|test[-_]?data|specs?|fixtures?)_*$", re.I)
+    TEST_FILE = re.compile(r"^(test_.*|conftest)\.py$|[._-](test|spec)s?\.\w+$", re.I)
+    ASIDE = {"script", "scripts", "ci", "example", "examples", "benchmark", "benchmarks"}
     WORDS = set("KEY KEYS APIKEY TOKEN SECRET SECRETS PASSWORD PASSWORDS PASSWD PASS PWD PASSPHRASE PAT CRED CREDS CREDENTIAL CREDENTIALS "
                 "DSN AUTH ASKPASS PRIVATE SALT JWT BEARER SK WEBHOOK KUBECONFIG TOKENS PASSCODE".split())
     GLUED = re.compile(r"(?<!COM)(?<!BY)(?<!TRES)PASS$|CONN(ECTION)?_?STR(ING)?$|SECRETKEYBASE$|(PASSCODE|PASSWORD|PASSWD|PWD|SECRET|TOKEN)$|(API|SECRET|SSH|ACCESS|PRIVATE|SIGNING|ENCRYPTION|CRYPT|AUTH|MASTER|SERVICE|HOST|GPG|DEPLOY|LICENSE|CLIENT|APP)KEY$")
@@ -68,8 +71,10 @@ class Safety:
                 self.fail(f"--env needs NAME=VALUE: {x}")
             self.given.update([x.split("=", 1)])
         self.with_env, self.big, self.said = opt("with_env_file", False), opt("big", False), set()
+        self.show_env, self.tracked = opt("show_env", False), None
+        self.keep_files = [self.inside(x, "--keep-file", link_ok=True) for x in opt("keep_file", [])]
         self.keep_home, self.git_user, self.deps, self.sites = opt("keep_home", False), None, None, {}
-        self.dropped = {}  # name: "login" or "file"
+        self.kept, self.dropped = set(), {}  # name: "login" or "file"
         self.names = {self.root, os.path.abspath(root)}  # every way the project's path is written
         typed = os.environ.get("PWD", "")
         if os.path.isabs(typed) and self.under(os.path.realpath(typed), self.root):
@@ -104,7 +109,9 @@ class Safety:
                 parser.add_argument(*a, **k)
         add("--env", action="append", default=[], metavar="NAME=VALUE", help="set a variable for the code being run")
         add("--keep-env", action="append", default=[], metavar="NAME", help="pass on a variable that looks like a login or a live service")
+        add("--show-env", action="store_true", help="list every variable that is not passed on")
         if copies:
+            add("--keep-file", action="append", default=[], metavar="PATH", help="copy this file even though it may hold a secret")
             add("--with-env-file", action="store_true", help="also copy .env files, .netrc and other files with logins")
             add("--leave-out", action="append", default=[], metavar="PATH", help="a file or folder to leave out of the copies")
             add("--keep-home", action="store_true", help="let the code use your real home folder instead of an empty temporary one")
@@ -117,7 +124,7 @@ class Safety:
         if fresh:
             shown = [x.encode("utf-8", "backslashreplace").decode().replace("\n", "\\n") for x in fresh[:20]]
             if len(fresh) == 1:
-                start = start.replace("links that point", "link that points").replace("submodules that are", "submodule that is")
+                start = start.replace("links that point", "link that points").replace("submodules that are", "submodule that is").replace("test keys that git tracks", "test key that git tracks")
             print(start.replace("#", str(len(fresh))) + ", ".join(shown)
                   + (f" and {len(fresh) - 20} more" if len(fresh) > 20 else "") + end, file=sys.stderr, flush=True)
 
@@ -191,19 +198,35 @@ class Safety:
         """Installed packages, which are linked and not copied."""
         return os.path.basename(path) == "node_modules" and os.path.isdir(path) or os.path.isfile(os.path.join(path, "pyvenv.cfg"))
 
-    def left_out(self, rel, secret, read=None):
-        """read returns the text of the file, for the few that hold a login only sometimes."""
+    def left_out(self, rel, secret, read=None, tracked=False):
+        """read returns the text of the file, for the few that hold a login only sometimes. tracked: known to be in git."""
         parts, low = rel.split(os.sep), rel.lower()
-        text = read() if read and not self.with_env and re.search(r"(^|/)\.(npmrc|yarnrc(\.yml)?)$|\.(key|pem)$", low) else ""
-        if not self.with_env and (re.search(r"(^|/)\.(aws/credentials|kube/config|docker/config\.json)$", low)
-                                  or re.search(r"(?i)_auth|authtoken|_password" if low.endswith(("rc", ".yml")) else r"-----BEGIN [A-Z ]*PRIVATE KEY", text)):
-            secret.add(rel)
+        if self.SKIP & set(parts) or any(self.under(rel, x) for x in self.leave):
             return True
-        for i, n in enumerate(parts):
-            if self.ENV_FILE.match(n) and not self.with_env:
-                secret.add(os.sep.join(parts[:i + 1]))
-                return True
-        return bool(self.SKIP & set(parts)) or any(self.under(rel, x) for x in self.leave)
+        if self.with_env or any(self.under(rel, x) or self.under(x, rel) for x in self.keep_files):
+            return False
+        text = read() if read and re.search(r"(^|/)\.(npmrc|yarnrc(\.yml)?)$|\.(key|pem)$", low) else ""
+        found = next((os.sep.join(parts[:i + 1]) for i, n in enumerate(parts) if self.ENV_FILE.match(n)), None)
+        if re.search(r"(^|/)\.(aws/credentials|kube/config|docker/config\.json)$", low) or re.search(
+                r"(?i)_auth|authtoken|_password" if low.endswith(("rc", ".yml")) else r"-----BEGIN [A-Z ]*PRIVATE KEY", text):
+            found = rel
+        if found == rel and re.search(r"\.(key|pem)$|(^|/)id_\w+$", low) and any(self.TESTS.match(n) for n in parts[:-1]) and (tracked or self._is_tracked(rel)):
+            self.kept.add(rel)
+            return False
+        if found:
+            secret.add(found)
+        return bool(found)
+
+    def _is_tracked(self, rel):
+        if self.tracked is None:
+            with contextlib.suppress(OSError):
+                r = subprocess.run(["git", "ls-files", "-z"], cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self.tracked = set(os.fsdecode(r.stdout).split("\0"))
+        return rel in (self.tracked or ())
+
+    def _say_secrets(self, secret):
+        self.say("Left out files that may hold secrets: ", secret, " (--with-env-file copies them, --keep-file PATH copies one)")
+        self.say("Copied # test keys that git tracks: ", self.kept)
 
     @staticmethod
     def _start_of(path):
@@ -237,7 +260,7 @@ class Safety:
                     dirs.remove(n)
                 if kind:
                     out.append((kind, rel, size))
-        self.say("Left out files that may hold secrets: ", secret, " (--with-env-file copies them)")
+        self._say_secrets(secret)
         self.deps = [x for x in out if x[0] == "deps"]
         return out
 
@@ -257,7 +280,7 @@ class Safety:
             info, name = line.split("\t", 1)
             _, kind, sha, size = info.split()
             rel = os.path.join(base, name)
-            if self.left_out(rel, found, lambda: self._git("cat-file", "blob", sha, cwd=home)):
+            if self.left_out(rel, found, lambda: self._git("cat-file", "blob", sha, cwd=home), tracked=True):
                 continue
             if kind != "commit":
                 out.append(("file", rel, int(size) if size.isdigit() else 0))
@@ -268,7 +291,7 @@ class Safety:
             else:
                 out += [("module " + sha, rel, 0), *self.git_files(sha, rel, found)]
         if secret is None:
-            self.say("Left out files that may hold secrets: ", found, " (--with-env-file copies them)")
+            self._say_secrets(found)
         return out
 
     def check_size(self, plans):
@@ -550,12 +573,7 @@ class Safety:
         fresh = {k: v for k, v in fresh.items() if k not in self.dropped}
         self.dropped.update(fresh)
         if fresh:
-            used = self._used(fresh)
-            for n in sorted(used)[:5]:
-                self.say("", [n], " is used by this project and was left out. " + self.hint.replace("{name}", n))
-            rest = {k for k in fresh if k not in sorted(used)[:5]}
-            self.say("Not passed to the code being run: ", [k for k in rest if fresh[k] == "login"], " (--keep-env NAME passes one on)")
-            self.say("Not passed on, because they name real files outside the project: ", [k for k in rest if fresh[k] == "file"], " (--env NAME=VALUE sets a test file)")
+            self._say_dropped(fresh)
         inside = os.path.realpath(copy) != self.root
         path = [*(self._imports(copy) if inside else []), cwd, os.path.join(cwd, "src")]
         env.update(self._home(os.path.realpath(copy), env) if inside else {})
@@ -565,12 +583,27 @@ class Safety:
         env.update((k, self.rewrite(v, copy)) for k, v in self.given.items())
         return {**env, "PYTHONPATH": os.pathsep.join(path), "PYTHONDONTWRITEBYTECODE": "1", "PWD": cwd, **({"NOBLUFF_COPY": os.path.realpath(copy)} if inside else {}), **more}
 
+    def _say_dropped(self, fresh):
+        """One line, naming only what the project's own code reads. missing() finds the ones that matter to a failure."""
+        used, count = sorted(self._used(fresh)), f"{len(fresh)} variable{'s' * (len(fresh) > 1)}"
+        if self.show_env:
+            self.say("Not passed to the code being run: ", [k for k in fresh if fresh[k] == "login"], " (--keep-env NAME passes one on)")
+            self.say("Not passed on, because they name real files outside the project: ", [k for k in fresh if fresh[k] == "file"], " (--env NAME=VALUE sets a test file)")
+        more = "" if self.show_env else f" ({count} left out in all; --show-env lists them)"
+        if used:
+            names = ", ".join(used[:5]) + (f" and {len(used) - 5} more" if len(used) > 5 else "")
+            self.say("", [names], (" is used by this project and was left out. " if len(used) == 1 else " are used by this project and were left out. ") + self.hint.replace("{name}", used[0]) + more)
+        elif not self.show_env:
+            print(f"Left out {count} that may be logins or name real data (--show-env lists them)", file=sys.stderr, flush=True)
+
     def _used(self, names):
-        """The names that appear in the project's own files. A quick text search that gives up after two seconds."""
+        """The names that the project's own code mentions; in tests, only where they are read. A quick text search that gives up after two seconds."""
         found, end = set(), time.monotonic() + 2
+        read = re.compile(rb"(?:environ\w*|getenv|process\.env|\bENV|LookupEnv)[^\w\n]{0,4}(?:get|fetch|pop)?[^\w\n]{0,4}(\w+)")
         search = re.compile(rb"(?<![A-Za-z0-9_])(?:" + b"|".join(re.escape(os.fsencode(n)) for n in names) + rb")(?![A-Za-z0-9_])")
         for folder, dirs, files in os.walk(self.root):
-            dirs[:] = [d for d in dirs if d not in self.SKIP and not self.CI.search(d) and not self.is_deps(os.path.join(folder, d))]
+            tests = any(self.TESTS.match(x) for x in os.path.relpath(folder, self.root).split(os.sep))
+            dirs[:] = [d for d in dirs if d not in self.SKIP and d.lower() not in self.ASIDE and not self.CI.search(d) and not self.is_deps(os.path.join(folder, d))]
             for n in files:
                 p = os.path.join(folder, n)
                 if self.CI.search(n):
@@ -580,7 +613,11 @@ class Safety:
                 with contextlib.suppress(OSError):
                     if os.path.isfile(p) and os.path.getsize(p) < 10 ** 6 and not self.ENV_FILE.match(n):
                         with open(p, "rb") as f:
-                            found.update(os.fsdecode(m) for m in search.findall(f.read()))
+                            text = f.read()
+                            seen = {os.fsdecode(m) for m in search.findall(text)}
+                            if seen and (tests or self.TEST_FILE.search(n)):
+                                seen &= {os.fsdecode(m) for m in read.findall(text)}
+                            found |= seen
         return found
 
     def missing(self, *texts):
@@ -788,6 +825,7 @@ JUNK = {".git", ".nobluff", "__pycache__", ".tox", ".nox", ".pytest_cache", ".my
 CANNOT_RUN = re.compile(r"^(?:E\s+)?(?:\w+\.)*(?:SyntaxError|IndentationError|ModuleNotFoundError|ImportError)\b.*|.*\bfixture '[^']+' not found.*"
                         r"|.*Cannot find (?:module|package).*|.*ERR_MODULE_NOT_FOUND.*|.*\[(?:build|setup) failed\].*|.*command not found.*"
                         r"|.*can't open file .*|.*error: cannot find symbol.*|.*error\[E\d+\].*", re.M)
+START = time.monotonic()
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 COMMON = '''
@@ -887,6 +925,13 @@ if __name__ == "__main__":
 def fail(m):
     print(f"error: {m}", file=sys.stderr)
     sys.exit(2)
+
+
+def phase(m):
+    """A line of progress, with the time so far. Results already printed come out first."""
+    s = int(time.monotonic() - START)
+    sys.stdout.flush()
+    print(f"[{s // 60}m{s % 60:02d}s] {m}", file=sys.stderr, flush=True)
 
 
 def git(*a, cwd=None, env=None):
@@ -1049,6 +1094,19 @@ class Project:
         print(f"using {src} as {rel} in the copies")
         return rel
 
+    def kept_out(self, msg):
+        """Why a failure may be ours: it says that a file is missing, and the copies left that file out."""
+        if not re.search(r"(?i)no such file|not found|could not find|cannot find|does not exist|doesn't exist|invalid path|ENOENT|FileNotFound", msg):
+            return ""
+        gone = [(x, start) for start, x in self.safe.said if start.startswith("Left out")] + [(x, "--leave-out") for x in self.safe.leave]
+        for x, start in sorted(gone, key=lambda g: -len(g[0])):
+            full = re.search(rf"(?<![\w.-]){re.escape(x)}(?![\w.-])", msg)
+            if full or re.search(rf"[/\\'\"\s]{re.escape(os.path.basename(x))}(?![\w.-])", msg):
+                return f"needs {x}, which this script left out of the copies" + (
+                    f" as a possible secret. To copy it: --keep-file {shlex.quote(x)}" if "secrets" in start else " because of --leave-out" if start == "--leave-out"
+                    else " as a link that leads outside the project" if "links" in start else "")
+        return ""
+
     def source(self, rel):
         return self.outside.get(rel, self.root / rel)
 
@@ -1088,18 +1146,43 @@ class Project:
         return dst
 
 
+RUNNERS = (("pytest", r"\bpy\.?test\b"), ("unittest", r"-m\s+unittest\b"), ("vitest", r"\bvitest\b|\b(?:vp|vite-plus)\s+(?:run\s+)?test\b"), ("jest", r"\bjest\b"),
+           ("go", r"\bgo\s+test\b"))
+# What each runner prints about its results, to recognise one behind a wrapper.
+SIGNS = (("vitest", r"^\s*Test Files  +.*\d+ (?:passed|failed)|^\s*RUN +v\d+\.\d+"), ("jest", r"^Test Suites: .*\d+ total"), ("pytest", r"^=+ .*\d+ (?:passed|failed|error).* in [\d.]+s"),
+         ("unittest", r"^Ran [1-9]\d* tests? in [\d.]+s$"), ("go", r"^--- (?:PASS|FAIL): Test|^ok  \t"))
+
+
+def spelled_out(cmd, folder=".", seen=()):
+    """The command with the package.json scripts it calls written out, and theirs."""
+    try:
+        scripts = json.loads(Path(folder, "package.json").read_text("utf-8")).get("scripts") or {}
+    except (OSError, ValueError, AttributeError):
+        return cmd
+    out = cmd
+    for m in re.finditer(r"\b(?:npm|yarn|pnpm|bun)\s+(?:(?:-s|--silent)\s+)?(?:run(?:-script)?\s+)?([\w:.-]+)", cmd):
+        name = "test" if m.group(1) == "t" else m.group(1)
+        if isinstance(scripts.get(name), str) and name not in seen and not re.match(r"bun\s+test\b", m.group(0)):
+            out += "\n" + spelled_out(scripts[name], folder, (*seen, name))
+    return out
+
+
 def detect(cmd):
-    for kind, rx in (("pytest", r"\bpy\.?test\b"), ("unittest", r"-m\s+unittest\b"), ("vitest", r"\bvitest\b"), ("jest", r"\bjest\b"), ("go", r"\bgo\s+test\b")):
-        if re.search(rx, cmd):
-            return kind
-    if re.search(r"\b(npm|yarn|pnpm|bun)\b", cmd) and Path("package.json").is_file():
-        try:
-            m = re.search(r"\b(?:run\s+)?(test[\w:-]*)", cmd)
-            script = json.loads(Path("package.json").read_text("utf-8")).get("scripts", {}).get(m.group(1) if m else "test", "")
-        except (ValueError, AttributeError):
-            script = ""
-        return next((k for k in ("vitest", "jest") if re.search(rf"\b{k}\b", script)), "exit")
-    return "exit"
+    full = spelled_out(cmd)
+    return next((kind for text in (cmd, full) for kind, rx in RUNNERS if re.search(rx, text)), "exit")
+
+
+def looks_like(out):
+    """The runner whose results these are, for a command that hides it."""
+    return next((kind for kind, rx in SIGNS if re.search(rx, out, re.M)), None)
+
+
+def tool_said(out):
+    """The line of the output that says why the tool stopped, which is seldom among the last ones."""
+    lines = [x.strip() for x in out.splitlines() if x.strip() and not re.match(r"\s*at |\s*Node\.js v|\s*\^+$", x)]
+    rx = r"^(?:\w*Error|error|fatal|ERR!?|npm error|\S+: error)\b ?[:\[]?.*\w|\b(?:unknown option|Expected a single value|command not found|No test files found|not found)\b"
+    line = next((x for x in lines if re.search(rx, x)), None)
+    return f"The tool said: {one_line(line, 300)}\n" if line else ""
 
 
 def ran_nothing(out):
@@ -1166,11 +1249,14 @@ class Tests:
                    FIXPROOF_ROOT=str(self.p.root))
         if self.kind == "pytest":
             env["PYTEST_ADDOPTS"] = (env.get("PYTEST_ADDOPTS", "") + " --maxfail=0 -p _fixproof_pytest").strip()
-        elif self.kind == "jest":
-            cmd += f" --ci --json --outputFile={shlex.quote(str(report))}"
-        elif self.kind == "vitest":
-            cmd += f" --run --reporter=json --outputFile={shlex.quote(str(report))}"
-            env["CI"] = "1"
+        elif self.kind in ("jest", "vitest"):
+            flags, full = {"jest": ("--ci", "--json"), "vitest": ("--reporter=json",)}[self.kind], spelled_out(cmd, cwd)
+            cmd = re.sub(r"\s--outputFile[=\s]\S+", "", cmd)
+            cmd += "".join(f" {x}" for x in flags if not re.search(rf"(?<!\S){x}(?!\S)", full)) + f" --outputFile={shlex.quote(str(report))}"
+            if self.kind == "vitest":
+                env["CI"] = "1"  # enough to stop it from watching; a second --run is an error
+                if re.search(r"(?<!\S)(?:--watch|-w)(?!\S)", full) and not re.search(r"(?<!\S)--run\b", full):
+                    cmd += " --run"
         code, out, _ = self.p.safe.run(self.p.safe.rewrite(cmd, tree), cwd, env, self.timeout)
         out = ANSI.sub("", out)
         text = report.read_text("utf-8", "replace") if report.is_file() else ""
@@ -1191,13 +1277,14 @@ class Tests:
         elif self.kind == "go":
             records = self.read_go(out, focused, tree)
         elif code is not None:
-            m = CANNOT_RUN.search(out)
+            m = None if re.search(r"\b[1-9]\d* (?:passed|passing)\b", out) else CANNOT_RUN.search(out)  # tests ran, so that text is about something else
             empty = "the command ran no tests" if ran_nothing(out) else ""
             records = [{"id": "command", "file": "", "status": "pass" if code == 0 and not empty else "fail", "when": "exit", "msg": out[-4000:],
                         "broken": empty or m.group(0) if m or empty else f"exit code {code}" if code in (125, 126, 127) or code < 0 or code > 128 else ""}]
         tests, mine = {}, {os.path.realpath(tree / f) for f in self.files}
         rank = {"assert": 0, "crash": 1, "unclear": 2, "broken": 3}
         for r in records:
+            r["id"] = r["id"].replace(str(tree), "<copy>")  # a parameter can hold the folder, which differs in every run
             if focused and r["file"] and mine and r["file"] not in mine and r["when"] != "collect":
                 continue
             if r["status"] == "fail":
@@ -1223,7 +1310,7 @@ class Tests:
                 msg = ANSI.sub("", "\n".join(c.get("failureMessages") or []))
                 m = re.match(r"\s*(?:Error: )?(\w*Error)\b", msg)
                 types = ["AssertionError"] if re.search(r"\bexpect\w*\(|AssertionError|ERR_ASSERTION|\bSnapshot `|^Error: expected ", msg) else [m.group(1) if m else "Error"]
-                res.append({"id": f"{os.path.basename(path)} > {c.get('fullName') or c.get('title')}", "file": path, "when": "call", "types": types, "msg": re.split(r"\n\s+at ", msg)[0],
+                res.append({"id": f"{os.path.basename(path)} > {c.get('fullName') or c.get('title')}", "file": path, "title": c.get("title"), "when": "call", "types": types, "msg": re.split(r"\n\s+at ", msg)[0],
                             "status": {"passed": "pass", "failed": "fail"}.get(c.get("status"), "skip"),
                             "frames": [os.path.realpath(x) for x in re.findall(r"^\s+at .*?(/[^\s():]+):\d+", msg, re.M)]})
         return res
@@ -1280,6 +1367,9 @@ class Tests:
             key = [x for x in lines if re.search(r"\w*(Error|Exception)\b|undefined|Cannot find|not declared|unknown field", x)]
             return "broken", "the test file did not load: " + one_line(re.sub(r"^E\s+", "", key[-1] if key else (lines or ["unknown reason"])[-1]))
         name = types[0] if types else ""
+        kept_out = self.p.kept_out(r.get("msg", ""))
+        if kept_out:
+            return "broken", kept_out
         short = gist(msg)
         said = short if not name or short.startswith(name) or name in ("AssertionError", "Failed", "Error") else f"{name}: {short}"
         if "FixtureLookupError" in types:
@@ -1328,7 +1418,7 @@ def changed_files(p, old, new):
 
 
 def pieces(name, text):
-    """Split a test file into named tests and top-level values: {name: (what to compare, source lines)}."""
+    """Split a test file into named tests and top-level values: {name: [(what to compare, source lines)]}."""
     res, lines = {}, text.splitlines()
     if name.endswith(".py"):
         try:
@@ -1347,15 +1437,32 @@ def pieces(name, text):
                     key, start = n.targets[0].id, n.lineno
                 else:
                     continue
-                res[prefix + key] = (ast.dump(n), lines[start - 1:n.end_lineno])
+                res.setdefault(prefix + key, []).append((ast.dump(n), lines[start - 1:n.end_lineno]))
         visit(tree.body, "")
         return res
     rx = r"^func\s+(Test\w+)" if name.endswith(".go") else r"^\s*(?:it|test)(?:\.\w+(?:\([^()]*\))?)*\(\s*(['\"`].+?['\"`])\s*,"
-    heads = list(re.finditer(rx, text, re.M))
-    for m, after in zip(heads, heads[1:] + [None]):
-        block = text[m.start():after.start() if after else len(text)]
-        res[m.group(1)] = ("".join(block.split()), block.splitlines())
+    for m in re.finditer(rx, text, re.M):
+        start = text.count("\n", 0, m.start(1))
+        while start and not re.match(r"\s*(?:it|test|func)\b", lines[start]):
+            start -= 1
+        deep, end = indent(lines[start]), start + 1
+        while end < len(lines) and (not lines[end].strip() or indent(lines[end]) > deep):
+            end += 1
+        if end < len(lines) and indent(lines[end]) == deep and re.match(r"\s*[)}\]]", lines[end]):
+            end += 1
+        block = lines[start:end]
+        res.setdefault(m.group(1), []).append(("".join("".join(block).split()), block))
     return res
+
+
+def indent(line):
+    return len(line) - len(line.lstrip())
+
+
+def only_added(a, b):
+    """Every line of a is still in b, in the same order."""
+    rest = iter(b)
+    return all(x in rest for x in a)
 
 
 def edited(base, newest, files):
@@ -1364,14 +1471,26 @@ def edited(base, newest, files):
     for f in files:
         if not (base / f).is_file() or not (newest / f).is_file():
             continue
-        old, new = (pieces(f, (d / f).read_text("utf-8", "replace")) for d in (base, newest))
-        for k in old:
-            if k not in new or old[k][0] == new[k][0]:
-                continue
-            a, b = ([x.strip() for x in v[k][1] if re.search(r"\w", x)] for v in (old, new))
-            hunks = [(a[i:j], b[m:n]) for op, i, j, m, n in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if op in ("replace", "delete")]
-            if hunks:
-                res.append((f"{f}: {k}", [x for h in hunks for x in h[0]], [x for h in hunks for x in h[1]]))
+        texts = [(d / f).read_text("utf-8", "replace") for d in (base, newest)]
+        if only_added(*(x.splitlines() for x in texts)):
+            continue
+        old, new = (pieces(f, x) for x in texts)
+        for k in old:  # a name can be used twice, so match equal ones first
+            left, now = list(old[k]), list(new.get(k, []))
+            for x in old[k]:
+                same = next((y for y in now if y[0] == x[0]), None)
+                if same:
+                    left.remove(x)
+                    now.remove(same)
+            for x in left if now else []:
+                a = [z.strip() for z in x[1] if re.search(r"\w", z)]
+                options = [[z.strip() for z in y[1] if re.search(r"\w", z)] for y in now]
+                if any(only_added(a, b) for b in options):
+                    continue
+                b = max(options, key=lambda b: difflib.SequenceMatcher(None, a, b, autojunk=False).ratio())
+                hunks = [(a[i:j], b[m:n]) for op, i, j, m, n in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if op in ("replace", "delete")]
+                if hunks:
+                    res.append((f"{f}: {k}", [z for h in hunks for z in h[0]], [z for h in hunks for z in h[1]]))
     return res
 
 
@@ -1388,9 +1507,21 @@ def before(old, i, say):
     return "the same failure" if r["say"] == say else "a different failure: " + r["say"]
 
 
+def title(kind, i, record):
+    """The name of a test as its file spells it."""
+    if kind == "pytest":
+        return i.split("[")[0].rsplit("::")[-1]
+    if kind == "unittest":
+        return i.split(" ")[0].rsplit(".")[-1]
+    if kind == "go":
+        return re.sub(r"/.*", "", i.rsplit(".Test")[-1] if ".Test" not in i else "Test" + i.split(".Test", 1)[1])
+    return (record or {}).get("title") or i
+
+
 def prove(a, p):
     old, new = p.sha(a.old), a.new if a.new == "working" else p.sha(a.new)
     changed = changed_files(p, old, new)
+    phase("copying both versions")
     newest = p.at(new, "new")
     there = lambda f: (newest / f).exists()
     tests = [p.place(t) for t in a.tests] or [f for f in changed if TESTFILE.search(f) and there(f)]
@@ -1417,8 +1548,10 @@ def prove(a, p):
     t = Tests(p, a.cmd, a.kind, tests, a.timeout, a.expect, a.path)
     t.added = changed
     base = p.at(old, "old")
-    edits = edited(base, newest, [f for f in dict.fromkeys(tests + changed) if TESTFILE.search(f) and f not in p.outside])
-    had = {f: (base / f).read_text("utf-8", "replace") if (base / f).is_file() else "" for f in tests}
+    edits = edited(base, newest, [f for f in tests if f not in p.outside])
+    beside = edited(base, newest, [f for f in changed if TESTFILE.search(f) and f not in tests])
+    reads = lambda tree: "\n".join((tree / f).read_text("utf-8", "replace") for f in dict.fromkeys(tests + changed) if TESTFILE.search(f) or f in tests if (tree / f).is_file())
+    had, has = reads(base), reads(newest)
     plain_old = p.again(base)
     for f in tests + also + support:
         p.put(f, base, newest)
@@ -1443,6 +1576,7 @@ def prove(a, p):
     def runs(tree, label):
         res = []
         for i in range(a.repeat):
+            phase(f"new tests on the {label} code, run {i + 1} of {a.repeat}")
             copy = p.again(tree)
             r = t.run(copy, seed=i)
             shutil.rmtree(copy, ignore_errors=True)
@@ -1451,7 +1585,10 @@ def prove(a, p):
                 fail(f"the tests took over {a.timeout}s on the {label} code. If the bug is a hang, put a short time limit inside the test so it fails cleanly; "
                      "otherwise raise --timeout")
             if not r["tests"]:
-                fail(f"no test results on the {label} code (exit {r['code']})\n{tail(r['out'])}")
+                fail(f"no test results on the {label} code (exit {r['code']})\n{tool_said(r['out'])}{tail(r['out'])}")
+            hidden = looks_like(r["out"]) if t.kind == "exit" and not a.expect and a.kind == "auto" else None
+            if hidden:
+                fail(f"these are {hidden} results, but the command hides that, so only its exit code was read. Run again with --kind {hidden}")
             res.append(r)
         return res
 
@@ -1461,6 +1598,7 @@ def prove(a, p):
     first = lambda rs, i: next(r["tests"][i] for r in rs if r["tests"].get(i, {}).get("status") == "fail")
     bad = [i for i in ids if "fail" in status(news, i)]
     if bad:
+        phase("some fail, so the new tests on the old code, to compare")
         was = t.run(p.again(base))
         leak_check(was)
         print("\nFails on the NEW code:")
@@ -1470,11 +1608,25 @@ def prove(a, p):
             then[i] = before(was, i, say)
             print(f"  {i}  ({status(news, i).count('fail')} of {a.repeat} runs)\n      new: {say}\n      old: {then[i]}")
         if all(first(news, i)["why"] == "broken" for i in bad):
-            print("\nCOULD NOT CHECK: the tests do not run on the new code either")
+            ran = sum("pass" in status(news, i) for i in ids)
+            print("\nCOULD NOT CHECK: " + (f"{len(bad)} of the tests do not run on the new code; the other {ran} pass there" if ran else
+                                          f"the command failed on the new code too (exit {news[0]['code']}). If tests did run, name the runner with --kind" if t.kind == "exit" else
+                                          "the tests do not run on the new code either"))
             return 2
         real = ("assert", "crash")
         moved = [i for i in bad if then[i].startswith("a different") and was["tests"][i]["why"] in real and first(news, i)["why"] in real]
-        if all("pass" in status(news, i) for i in bad):
+        fixed_now = [i for i in ids if set(status(news, i)) == {"pass"} and was["tests"].get(i, {}).get("status") == "fail" and was["tests"][i]["why"] in real]
+        both = [i for i in bad if was["tests"].get(i, {}).get("status") == "fail"]
+        if fixed_now and both:
+            print(f"\nPARTLY FIXED: {len(fixed_now)} test(s) went from failing to passing, {len(both)} still fail(s)")
+            print("  Now passing:")
+            for i in fixed_now:
+                print(f"    {i}\n        old: {was['tests'][i]['say']}")
+            print("  Failing on both versions:\n" + "\n".join(f"    {i}" for i in both))
+            worse = [i for i in bad if i not in both]
+            if worse:
+                print("  Not failing on the old code:\n" + "\n".join(f"    {i}" for i in worse))
+        elif all("pass" in status(news, i) for i in bad):
             print("\nNOT FIXED: the tests are unstable on the new code")
         elif all(then[i].startswith("passed") for i in bad):
             print("\nTHE CHANGE BROKE SOMETHING: tests that passed on the old code fail on the new code")
@@ -1525,7 +1677,8 @@ def prove(a, p):
                     if not (JUNK | {"node_modules"}) & set(f.strip("/").split("/")) and Path(f.strip("/")) not in p.linked and not f.endswith(".pyc")]
             if lost and new == "working":
                 print("  Files git ignores are not in the old copy: " + ", ".join(lost[:5]))
-    fresh = [i for i in groups["passes"] if not any(re.split(r"[\[ ]", re.split(r"::|[./]| > ", i)[-1])[0] in text for text in had.values() if text)]
+    in_text = lambda i, text: re.search(rf"(?<!\w){re.escape(title(t.kind, i, news[0]['tests'].get(i)))}(?!\w)", text)
+    fresh = [i for i in groups["passes"] if had and in_text(i, has) and not in_text(i, had)]
     new_ones = f" New here: {', '.join(fresh[:5])}." if fresh else ""
     count = len(groups["passes"])
     only_passes = count and not (groups["proof"] or groups["mixed"] or groups["unclear"])
@@ -1555,26 +1708,29 @@ def prove(a, p):
         kind = detect(a.suite)
         shutil.rmtree(t.plugins)
         s = Tests(p, a.suite, kind if a.kind == "auto" or kind != "exit" else a.kind, tests, a.timeout, None, a.path)
-    code, note = suite(p, s, newest, plain_old)
+    code, note = suite(p, s, newest, plain_old, beside)
     print(f"\nFIX SHOWN by {n} test(s)" + (". ", ", BUT THE SUITE FAILS. ", ", BUT THE SUITE WAS NOT CHECKED. ")[code] + note + "." * (not note.endswith(".")) + scope)
     return code
 
 
-def suite(p, t, newest, plain_old):
+def suite(p, t, newest, plain_old, beside):
     print("\nRest of the suite on the new code:")
+    if beside:
+        print("  existing tests that this change edits, so a pass may not mean what it did: " + ", ".join(x[0] for x in beside[:5]) + (f" and {len(beside) - 5} more" if len(beside) > 5 else ""))
 
-    def go(tree, seed=0):
+    def go(tree, label, seed=0):
+        phase(f"whole suite on the {label}")
         copy = p.again(tree)
         r = t.run(copy, focused=False, seed=seed)
         shutil.rmtree(copy, ignore_errors=True)
         return r
 
-    r = go(newest)
+    r = go(newest, "new code")
     leak_check(r)
     if r["code"] is None:
         return 2, f"The suite took over {t.timeout}s"
     if not r["tests"]:
-        print(tail(r["out"]))
+        print(tool_said(r["out"]) + tail(r["out"]))
         return 2, "The suite gave no test results"
     fails = [i for i, x in r["tests"].items() if x["status"] == "fail"]
     passed = sum(x["status"] == "pass" for x in r["tests"].values())
@@ -1586,14 +1742,15 @@ def suite(p, t, newest, plain_old):
                 return 2, f"The suite stopped early, with exit code {r['code']}"
             print(f"  note: every test passed but the command exited {r['code']} (a coverage limit or plugin?)")
         return (0, "The suite passes") if passed else (2, "Every suite test was skipped")
-    before, second = go(plain_old), go(newest)
+    before, second = go(plain_old, "old code, to see which failures are new"), go(newest, "new code again")
     if before["code"] is None or second["code"] is None:
         return 2, "The suite timed out while checking whether its failures are new"
     was = {i for i, x in before["tests"].items() if x["status"] == "fail"}
     still = {i for i, x in second["tests"].items() if x["status"] == "fail"}
     fresh = [i for i in fails if i in still and i not in was]
+    ours = [i for i in fails if "this script left out" in r["tests"][i]["say"]]
     for i in fails:
-        mark = "was failing before the fix" if i in was else ("does not load" if r["tests"][i]["why"] == "broken" else "NEW FAILURE") if i in still else "unstable, passed on a second run"
+        mark = "NOT CHECKED" if i in ours else "was failing before the fix" if i in was else ("does not load" if r["tests"][i]["why"] == "broken" else "NEW FAILURE") if i in still else "unstable, passed on a second run"
         print(f"  {mark}: {i}\n      {r['tests'][i]['say']}")
     if t.kind == "exit":
         print(tail(r["out"]))
@@ -1602,6 +1759,9 @@ def suite(p, t, newest, plain_old):
     real = [i for i in fresh if r["tests"][i]["why"] != "broken"]
     if real:
         return 1, f"{len(real)} test(s) that did not fail before now fail"
+    if ours:
+        options = sorted({m for i in ours for m in re.findall(r"--keep-file .+", r["tests"][i]["say"])})
+        return 2, f"{len(ours)} test(s) need a file that this script left out of the copies, so they were not checked" + (". Run again with " + " ".join(options) if options else "")
     unloaded = [i for i in fails if r["tests"][i]["why"] == "broken" or r["tests"][i].get("when") == "collect"]
     if unloaded:
         return 2, f"{len(unloaded)} part(s) of the suite do not load in the copy, so their tests never ran" + ("" if passed else ", and no other test ran either") + ". Check whether they load in your folder"
@@ -1622,6 +1782,7 @@ def bisect(a, p):
     t = Tests(p, a.cmd, a.kind, tests, a.timeout, a.expect, a.path)
 
     def check(sha):
+        phase(f"checking {sha[:9]}")
         tree = p.at(sha, "commit")
         for f in files:
             p.put(f, tree)

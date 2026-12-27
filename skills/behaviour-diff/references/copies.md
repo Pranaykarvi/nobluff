@@ -25,3 +25,5 @@ On macOS, a process that detaches itself completely can outlive the run.
 If the two versions need different packages, copy the right one in from a local folder with `--setup`, by `$NOBLUFF_REF`. For judging a dependency upgrade itself, use upgrade-check.
 
 **Size.** The script stops with exit 2 before copying more than 2 GB in total, or more than half the free disk. It names the biggest folder. Use `--leave-out FOLDER` if the code doesn't need it, or `--big` to go ahead.
+
+`--show-env` lists every variable that was left out. `--keep-file PATH` copies one file that would be left out as a possible secret; check first that it is only test data.

@@ -445,7 +445,7 @@ class Safe(Base):
                     self.assertFalse(os.path.exists(".env"))
         """)
         given = {"AA_API_KEY": "hush-1", "AA_URL": "postgres://u:hush-2@db/x", "AA_KEEP_TOKEN": "a", "AA_PLAIN": "b"}
-        code = self.flaky("--runner", "unittest", "--only", "leftover", "--keep-env", "AA_KEEP_TOKEN", "--env", "AA_SET_KEY=c", env=given)
+        code = self.flaky("--runner", "unittest", "--only", "leftover", "--keep-env", "AA_KEEP_TOKEN", "--env", "AA_SET_KEY=c", "--show-env", env=given)
         self.assertEqual(code, 0, self.text)
         self.assertEqual((list(far.iterdir()), [p.name for p in (self.dir / "real").iterdir()]), ([], ["in.txt"]))
         self.assertIn("Left out 2 links that point outside the project: data, up", self.text)
