@@ -526,6 +526,25 @@ class Running(Base):
         time.sleep(2)
         self.assertFalse((self.real / "late").exists())
 
+    def test_a_stop_is_heard_while_the_main_thread_sleeps(self):
+        """The signal goes to another thread, so nothing wakes the main one. On a busy machine the same happens by bad luck."""
+        prog = (f"import signal, sys, threading, time; sys.path.insert(0, {str(PACK / 'tools')!r})\nfrom safety import Safety\ns = Safety('.')\nwait = threading.Lock()\nwait.acquire()\n"
+                "def go(t):\n    p = s.start('sleep 60', t, dict(PATH='/usr/bin:/bin'))\n    open(sys.argv[1] + '/pid', 'w').write(str(p.pid))\n    time.sleep(.3)\n"
+                "    signal.pthread_kill(threading.get_ident(), signal.SIGTERM)\n    time.sleep(60)\n"
+                "with s.temp('t-') as t:\n    threading.Thread(target=go, args=(t,), daemon=True).start()\n    wait.acquire()\n")
+        tmp = self.top / "tmp"
+        tmp.mkdir()
+        p = subprocess.Popen([sys.executable, "-B", "-c", prog, str(self.real)], cwd=self.d, env={**PLAIN, "TMPDIR": str(tmp)}, stderr=subprocess.DEVNULL)
+        try:
+            self.assertEqual(p.wait(10), 2)
+        finally:
+            p.kill()
+            p.wait()
+        self.assertEqual(os.listdir(tmp), [])
+        time.sleep(0.3)
+        state = subprocess.run(["ps", "-o", "stat=", "-p", (self.real / "pid").read_text()], stdout=subprocess.PIPE, text=True).stdout
+        self.assertIn(state.strip()[:1], ("", "Z"))
+
     def test_writes_are_whole_and_locked(self):
         s, p = self.safe(), self.d / ".nobluff/s.json"
         (self.real / "hard").write_text("mine")

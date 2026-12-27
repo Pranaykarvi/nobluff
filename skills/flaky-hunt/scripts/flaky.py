@@ -61,6 +61,7 @@ class Safety:
     DATA_URL = re.compile(r"(?:jdbc:)?(?:sqlite\d?|duckdb|file)(?:\+\w+)?:(?:///|//)?([^?]*)", re.I)
     LIMIT = 2 * 1024 ** 3
     running, temps, ends, homes, lock, starting, pending, current = [], [], [], {}, threading.RLock(), None, None, None
+    watching, once, stopping = False, threading.Lock(), None
 
     def __init__(self, root=".", args=None, fail=None, hint="Pass a test value: --env {name}=test"):
         self.hint, Safety.current = hint, self
@@ -90,6 +91,7 @@ class Safety:
             for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 if signal.getsignal(s) != signal.SIG_IGN:  # as under nohup
                     signal.signal(s, Safety._signal)
+            Safety._watch()
 
     @staticmethod
     def _fail(message):
@@ -661,12 +663,41 @@ class Safety:
                 Safety.ends.pop()()
 
     @staticmethod
+    def _watch():
+        """Python runs signal handlers in the main thread, which may be asleep, waiting for another thread. So a thread listens too."""
+        if Safety.watching:
+            return
+        Safety.watching = True
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+
+        def listen():
+            while True:
+                for number in os.read(r, 1):
+                    if number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP) and signal.getsignal(number) == Safety._signal:
+                        Safety._signal(number, None)
+
+        def forked():
+            with contextlib.suppress(ValueError):  # a child must not wake its parent's thread
+                signal.set_wakeup_fd(-1)
+
+        os.register_at_fork(after_in_child=forked)
+        threading.Thread(target=listen, daemon=True).start()
+
+    @staticmethod
     def _signal(number, _frame):
         if Safety.starting == threading.get_ident():  # a process is being started; start() finishes this
             Safety.pending = number
             return
-        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(s, signal.SIG_IGN)
+        if not Safety.once.acquire(False):  # another thread is already stopping everything and will end this process
+            while Safety.stopping != threading.get_ident():
+                time.sleep(1)
+            return
+        Safety.stopping = threading.get_ident()
+        with contextlib.suppress(ValueError):  # only the main thread may do this
+            for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(s, signal.SIG_IGN)
         Safety.lock.acquire(timeout=5)  # held until exit, so that no other thread starts anything
         Safety._stop_now()
         with contextlib.suppress(Exception):

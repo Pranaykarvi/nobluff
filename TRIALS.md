@@ -78,6 +78,10 @@ Four rounds in which agents tried to make the scripts do damage. All four succee
 
 These are fixed, and tests repeat most of the attacks. The fourth round's repairs haven't been attacked by anyone new. One known gap: if a Makefile or wrapper script starts a Python from outside the project that has your package installed in editable mode, that code runs from your real folder.
 
+## Found after the first release
+
+A stop request (Ctrl-C or SIGTERM) could be missed when a script was waiting for several commands at once, so the script and its commands kept running. One test on GitHub failed by chance and showed it. Under heavy load it happened in 4 of 14 runs; after the fix, in none of 40. Fixed in 0.1.1.
+
 ## Not tried yet
 
 Live trials in Go, Java or Ruby. PostgreSQL in a live trial (the tests use it). Windows.
